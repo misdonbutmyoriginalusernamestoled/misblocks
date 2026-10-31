@@ -11,6 +11,8 @@ const SeatBlock = preload("res://SeatBlock.gd")
 const SoundNodeScript = preload("res://SoundNode.gd")
 const TextLabelNodeScript = preload("res://TextLabelNode.gd")
 const ClickDetectorNodeScript = preload("res://ClickDetectorNode.gd")
+# Геометрия блоков (меш/коллизия/полувысота) — вынесена из этого файла.
+const BlockShapes = preload("res://BlockShapes.gd")
 
 var parent
 var camera
@@ -205,7 +207,7 @@ func _apply_blocks_data(blocks_data: Array):
 
 func _create_block_mesh(pos, shape_name: String = "Cube"):
 	var block = MeshInstance3D.new()
-	var mesh = _create_shape_mesh(shape_name)
+	var mesh = BlockShapes.create_mesh(shape_name)
 	block.mesh = mesh
 	block.position = pos
 	
@@ -216,7 +218,7 @@ func _create_block_mesh(pos, shape_name: String = "Cube"):
 	body.collision_mask = 1
 	
 	var shape = CollisionShape3D.new()
-	shape.shape = _create_collision_shape(shape_name, mesh)
+	shape.shape = BlockShapes.create_collision_shape(shape_name, mesh)
 	shape.position = Vector3.ZERO
 	body.add_child(shape)
 	block.add_child(body)
@@ -234,194 +236,10 @@ var entity_clipboard: Dictionary = {}
 # Смещение «гусенички» при повторных вставках модели, чтобы копии не накладывались
 var _entity_paste_offset := 1
 
-func _create_shape_mesh(shape_name: String) -> Mesh:
-	match shape_name:
-		"Sphere":
-			var m = SphereMesh.new()
-			m.radius = 0.5
-			m.height = 1.0
-			return m
-		"Cylinder":
-			var m = CylinderMesh.new()
-			m.top_radius = 0.5
-			m.bottom_radius = 0.5
-			m.height = 1.0
-			return m
-		"Wedge":
-			return _make_wedge_mesh()
-		"Capsule":
-			var m = CapsuleMesh.new()
-			# Классическая капсула ~1x1: цилиндр высотой 0.5 + две полусферы 0.25
-			m.radius = 0.25
-			m.height = 0.5
-			return m
-		"Torus":
-			var m = TorusMesh.new()
-			# Больше сегментов - гладкое кольцо без «рваного» шва.
-			# Внутренний/внешний радиус подобраны так, чтобы диаметр был ~1.
-			m.rings = 64
-			m.ring_segments = 32
-			m.inner_radius = 0.35
-			m.outer_radius = 0.55
-			return m
-		"SpawnBlock":
-			# ЕДИНИЧНЫЙ БОКС: толщина задаётся МАСШТАБОМ, а не мешем.
-			#
-			# Раньше меш был сплюснутым (0.1 по высоте), а scale оставался
-			# 1.0. Из-за этого ЛЮБАЯ логика, которая считает «масштаб =
-			# метры», работала неверно: ресайз полз в 10 раз медленнее,
-			# ручки улетали в стратосферу, позиция при растяжении
-			# считалась от неверной полувысоты.
-			#
-			# Теперь как у куба: меш 1x1x1, а реальная толщина живёт в
-			# block.scale.y (см. HALF_HEIGHT_* ниже и add_block).
-			return BoxMesh.new()
-		"SeatBlock":
-			# ЕДИНИЧНЫЙ БОКС по той же причине, что и SpawnBlock:
-			# толщина сиденья задаётся масштабом, а не формой меша.
-			return BoxMesh.new()
-		_:
-			var m = BoxMesh.new()
-			m.size = Vector3(1, 1, 1)
-			return m
-
-# Создаёт коллизию точно по форме блока (вместо «квадратного» бокса для всех):
-# Cube -> Box, Sphere -> Sphere, Cylinder -> Cylinder,
-# Wedge -> выпуклая оболочка вершин PrismMesh,
-# Torus -> тримеш низкополигонального тора (у выпуклой оболочки дырка кольца
-# залилась бы диском). Форма всегда единичного размера — масштаб даёт block.scale.
-func _create_collision_shape(shape_name: String, mesh: Mesh = null) -> Shape3D:
-	match shape_name:
-		"Sphere":
-			var s = SphereShape3D.new()
-			s.radius = 0.5
-			return s
-		"Cylinder":
-			var s = CylinderShape3D.new()
-			s.radius = 0.5
-			s.height = 1.0
-			return s
-		"Wedge":
-			if mesh != null:
-				var convex = mesh.create_convex_shape()
-				if convex != null:
-					return convex
-		"Torus":
-			var tm = TorusMesh.new()
-			tm.rings = 24
-			tm.ring_segments = 12
-			tm.inner_radius = 0.35
-			tm.outer_radius = 0.55
-			var tri = tm.create_trimesh_shape()
-			if tri != null:
-				return tri
-		"SpawnBlock":
-			# Единичная коробка: толщина приходит от block.scale.y.
-			# Коллайдер масштабируется вместе с блоком, поэтому тонкость
-			# задаётся масштабом, а не размером шейпа.
-			var spawn_box = BoxShape3D.new()
-			spawn_box.size = Vector3.ONE
-			return spawn_box
-		"SeatBlock":
-			# Единичная коробка по той же причине: толщина из масштаба.
-			var seat_box = BoxShape3D.new()
-			seat_box.size = Vector3.ONE
-			return seat_box
-		_:
-			pass
-	# Fallback (Cube, Capsule и неизвестные формы): единичный бокс
-	var box = BoxShape3D.new()
-	box.size = Vector3.ONE
-	return box
-
-# ==================== WEDGE ====================
-# Клин строится вручную, ЗАМКНУТЫМ (5 граней).
-#
-# У PrismMesh нет нижнего основания, поэтому блок просвечивал — приходилось
-# ставить CULL_DISABLED, а он ломал тени.
-#
-# ОБХОД ВЕРШИН ПРОВЕРЯЕТСЯ АВТОМАТИЧЕСКИ. Ручной подбор дважды дал неверный
-# результат, поэтому здесь нормаль каждого треугольника СРАВНИВАЕТСЯ с
-# направлением от центра фигуры: если нормаль смотрит внутрь, порядок вершин
-# треугольника меняется на обратный. Такой меш корректен независимо от
-# принятого в движке направления обхода.
-func _make_wedge_mesh() -> ArrayMesh:
-	var h := 0.5
-	var v0 := Vector3(-h, -h, -h)   # низ перед лево
-	var v1 := Vector3( h, -h, -h)   # низ перед право
-	var v2 := Vector3( h, -h,  h)   # низ зад  право
-	var v3 := Vector3(-h, -h,  h)   # низ зад  лево
-	var v4 := Vector3(-h,  h,  h)   # верх зад лево
-	var v5 := Vector3( h,  h,  h)   # верх зад право
-
-	# Каждая грань — два треугольника. Порядок вершин здесь произвольный:
-	# он будет проверен и при необходимости исправлен ниже.
-	var tris := [
-		# нижнее основание
-		[v0, v1, v2], [v0, v2, v3],
-		# задняя стенка
-		[v3, v2, v5], [v3, v5, v4],
-		# наклонная плоскость
-		[v0, v4, v5], [v0, v5, v1],
-		# боковая левая
-		[v0, v3, v4],
-		# боковая правая
-		[v1, v5, v2],
-	]
-
-	# ОРИЕНТАЦИЯ ГРАНЕЙ — ЕДИНЫЙ ПОДХОД.
-	#
-	# В Godot лицевой считается сторона, обходимая ПО ЧАСОВОЙ стрелке при
-	# взгляде снаружи. Векторное произведение (b-a)x(c-a) даёт нормаль для
-	# обхода ПРОТИВ часовой, то есть для лицевой стороны Godot его нужно
-	# БРАТЬ С ОБРАТНЫМ ЗНАКОМ.
-	#
-	# Отсюда и брались «внутренности»: нормаль по cross смотрела наружу,
-	# но сам треугольник был ориентирован как задний и отсекался.
-	# Поэтому разворачиваем обход так, чтобы cross смотрел ВНУТРЬ — тогда
-	# лицевая сторона Godot оказывается снаружи. Нормаль для освещения
-	# задаём явно и направляем НАРУЖУ.
-	var inner := Vector3(0.0, -0.25, 0.15)
-	var verts := PackedVector3Array()
-	var norms := PackedVector3Array()
-	for t in tris:
-		var a: Vector3 = t[0]
-		var b: Vector3 = t[1]
-		var c: Vector3 = t[2]
-		var mid := (a + b + c) / 3.0
-		var outward := (mid - inner).normalized()
-		var n := (b - a).cross(c - a)
-		if n.dot(outward) > 0.0:
-			# cross смотрит наружу -> обход разворачиваем, иначе Godot
-			# посчитает грань задней и отсечёт её
-			var tmp := b
-			b = c
-			c = tmp
-			n = (b - a).cross(c - a)
-		# Нормаль для освещения — перпендикуляр к грани, направленный
-		# наружу. Нормируем и при необходимости меняем знак.
-		n = n.normalized()
-		if n.dot(outward) < 0.0:
-			n = -n
-		verts.append(a); verts.append(b); verts.append(c)
-		norms.append(n); norms.append(n); norms.append(n)
-
-	var arrays := []
-	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = verts
-	arrays[Mesh.ARRAY_NORMAL] = norms
-	var uvs := PackedVector2Array()
-	uvs.resize(verts.size())
-	arrays[Mesh.ARRAY_TEX_UV] = uvs
-	var mesh := ArrayMesh.new()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	return mesh
-
-
 # Создаёт новый блок выбранной формы в сцене и добавляет в blocks/metadata.
 func add_block(shape_name: String = "Cube", pos: Vector3 = Vector3.ZERO) -> MeshInstance3D:
 	var block = MeshInstance3D.new()
-	var mesh = _create_shape_mesh(shape_name)
+	var mesh = BlockShapes.create_mesh(shape_name)
 	block.mesh = mesh
 	block.position = pos
 	
@@ -434,7 +252,7 @@ func add_block(shape_name: String = "Cube", pos: Vector3 = Vector3.ZERO) -> Mesh
 	# Коллизия повторяет форму блока (Sphere/Cylinder/Wedge/Torus — точная,
 	# а не «квадратная»). Форма единичная — масштаб даёт block.scale.
 	var shape = CollisionShape3D.new()
-	shape.shape = _create_collision_shape(shape_name, mesh)
+	shape.shape = BlockShapes.create_collision_shape(shape_name, mesh)
 	shape.position = Vector3.ZERO
 	body.add_child(shape)
 	block.add_child(body)
@@ -2387,14 +2205,9 @@ func _apply_properties_to_block(block, metadata):
 # (block.scale.y = 0.1 / 0.12), а не мешем, поэтому полувысота берётся из
 # той же константы.
 func get_shape_half_height(shape_name: String) -> float:
-	match shape_name:
-		"SpawnBlock":
-			return SpawnBlock.THICKNESS * 0.5
-		"SeatBlock":
-			return SeatBlock.SEAT_THICKNESS * 0.5
-		_:
-			# Все остальные меши единичные и центрированные
-			return 0.5
+	# Публичная точка входа для остальных модулей (Connector, инструменты):
+	# сама математика живёт в BlockShapes.
+	return BlockShapes.get_half_height(shape_name)
 
 
 # Рисунок на верхней грани SpawnBlock. Создаётся один раз.

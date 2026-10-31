@@ -37,7 +37,7 @@ const DayCycleScript = preload("res://DayCycle.gd")
 
 # Формы, доступные через стрелочку рядом с "Add Cube" (порядок = id в меню).
 # Capsule убрана из меню добавления; старые проекты с Capsule по-прежнему
-# загружаются (см. _create_shape_mesh в GameMain).
+# загружаются (см. BlockShapes.create_mesh).
 const ADD_SHAPES = ["Cube", "Sphere", "Cylinder", "Wedge", "Torus", "SpawnBlock", "SeatBlock"]
 # Размеры полей и подписей в блоке Snap: единые для обеих строк, чтобы
 # колонки сетки были одинаковой ширины и строки выстраивались ровно.

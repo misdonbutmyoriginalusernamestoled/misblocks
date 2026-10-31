@@ -174,7 +174,7 @@ static func create_shape_mesh(shape_name: String) -> Mesh:
 		"SpawnBlock":
 			# ЕДИНИЧНЫЙ бокс: толщина задаётся масштабом (scale.y).
 			# Сплюснутый меш ломал ресайз/ручки/позиционирование — см.
-			# комментарий в GameMain._create_shape_mesh.
+			# комментарий в BlockShapes.create_mesh.
 			return BoxMesh.new()
 		"SeatBlock":
 			# ЕДИНИЧНЫЙ бокс по той же причине: толщина из масштаба.
