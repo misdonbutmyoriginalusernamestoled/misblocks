@@ -5,6 +5,8 @@ class_name WorldBuilder
 const SpawnBlock = preload("res://SpawnBlock.gd")
 # Форма SeatBlock: сиденье, на которое садится игрок.
 const SeatBlock = preload("res://SeatBlock.gd")
+# Геометрия блоков — единый источник для редактора и игры.
+const BlockShapes = preload("res://BlockShapes.gd")
 
 # ==================== WorldBuilder.gd ====================
 # Общая утилита построения 3D-блоков из данных (JSON/snapshot).
@@ -76,7 +78,7 @@ static func build_world_from_data(parent: Node3D, blocks_data: Array) -> Array:
 static func build_block(parent: Node3D, data: Dictionary) -> MeshInstance3D:
 	var shape = str(data.get("Type", data.get("type", "Cube")))
 	var mat_name := str(data.get("Material", data.get("material", "Plastic")))
-	var mesh = create_shape_mesh(shape)
+	var mesh = BlockShapes.create_mesh(shape)
 	if mesh == null:
 		return null
 	
@@ -144,114 +146,6 @@ static func build_block(parent: Node3D, data: Dictionary) -> MeshInstance3D:
 	parent.add_child(block)
 	return block
 
-static func create_shape_mesh(shape_name: String) -> Mesh:
-	match shape_name:
-		"Sphere":
-			var m = SphereMesh.new()
-			m.radius = 0.5
-			m.height = 1.0
-			return m
-		"Cylinder":
-			var m = CylinderMesh.new()
-			m.top_radius = 0.5
-			m.bottom_radius = 0.5
-			m.height = 1.0
-			return m
-		"Wedge":
-			return make_wedge_mesh()
-		"Capsule":
-			var m = CapsuleMesh.new()
-			m.radius = 0.25
-			m.height = 0.5
-			return m
-		"Torus":
-			var m = TorusMesh.new()
-			m.rings = 64
-			m.ring_segments = 32
-			m.inner_radius = 0.35
-			m.outer_radius = 0.55
-			return m
-		"SpawnBlock":
-			# ЕДИНИЧНЫЙ бокс: толщина задаётся масштабом (scale.y).
-			# Сплюснутый меш ломал ресайз/ручки/позиционирование — см.
-			# комментарий в BlockShapes.create_mesh.
-			return BoxMesh.new()
-		"SeatBlock":
-			# ЕДИНИЧНЫЙ бокс по той же причине: толщина из масштаба.
-			return BoxMesh.new()
-		_:
-			var m = BoxMesh.new()
-			m.size = Vector3(1, 1, 1)
-			return m
-
-# ==================== WEDGE ====================
-# Клин строится ЗАМКНУТЫМ вручную (5 граней).
-#
-# У PrismMesh нет нижнего основания, поэтому блок просвечивал — в игре он
-# выглядел «треугольником» с видимыми внутренностями.
-#
-# ОБХОД ВЕРШИН ПРОВЕРЯЕТСЯ АВТОМАТИЧЕСКИ: нормаль каждого треугольника
-# сравнивается с направлением от центра фигуры, и при взгляде внутрь порядок
-# вершин меняется на обратный. Ручной подбор направления дважды дал неверный
-# результат, поэтому ориентация определяется расчётом, а не догадкой.
-static func make_wedge_mesh() -> ArrayMesh:
-	var h := 0.5
-	var v0 := Vector3(-h, -h, -h)   # низ перед лево
-	var v1 := Vector3( h, -h, -h)   # низ перед право
-	var v2 := Vector3( h, -h,  h)   # низ зад  право
-	var v3 := Vector3(-h, -h,  h)   # низ зад  лево
-	var v4 := Vector3(-h,  h,  h)   # верх зад лево
-	var v5 := Vector3( h,  h,  h)   # верх зад право
-
-	# Грань -> два треугольника. Порядок вершин проверится ниже.
-	var tris := [
-		[v0, v1, v2], [v0, v2, v3],   # нижнее основание
-		[v3, v2, v5], [v3, v5, v4],   # задняя стенка
-		[v0, v4, v5], [v0, v5, v1],   # наклонная плоскость
-		[v0, v3, v4],                 # боковая левая
-		[v1, v5, v2],                 # боковая правая
-	]
-
-	# ОРИЕНТАЦИЯ ГРАНЕЙ — тот же подход, что в GameMain.
-	#
-	# В Godot лицевой считается сторона, обходимая ПО ЧАСОВОЙ стрелке при
-	# взгляде снаружи, а cross(b-a, c-a) даёт нормаль для обхода ПРОТИВ
-	# часовой. Поэтому если cross смотрит наружу, обход надо развернуть:
-	# иначе грань считается задней, отсекается и видны внутренности.
-	var inner := Vector3(0.0, -0.25, 0.15)
-	var verts := PackedVector3Array()
-	var norms := PackedVector3Array()
-	for t in tris:
-		var a: Vector3 = t[0]
-		var b: Vector3 = t[1]
-		var c: Vector3 = t[2]
-		var mid := (a + b + c) / 3.0
-		var outward := (mid - inner).normalized()
-		var n := (b - a).cross(c - a)
-		if n.dot(outward) > 0.0:
-			var tmp := b
-			b = c
-			c = tmp
-			n = (b - a).cross(c - a)
-		# Нормаль для освещения — перпендикуляр к грани, направленный наружу
-		n = n.normalized()
-		if n.dot(outward) < 0.0:
-			n = -n
-		verts.append(a); verts.append(b); verts.append(c)
-		norms.append(n); norms.append(n); norms.append(n)
-
-	var arrays := []
-	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = verts
-	arrays[Mesh.ARRAY_NORMAL] = norms
-	var uvs := PackedVector2Array()
-	uvs.resize(verts.size())
-	arrays[Mesh.ARRAY_TEX_UV] = uvs
-	var mesh := ArrayMesh.new()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	return mesh
-
-
 static func apply_material(block: MeshInstance3D, color_str: String, transparency: float, shape: String, material_name: String = "Plastic"):
 	var mat = StandardMaterial3D.new()
 	mat.albedo_color = Color(color_str) if color_str != "" else Color.WHITE
@@ -286,64 +180,12 @@ static func add_collider(block: MeshInstance3D, shape_name: String = "Cube"):
 	body.collision_layer = 1
 	body.collision_mask = 1
 	var shape = CollisionShape3D.new()
-	shape.shape = _make_collision_shape(shape_name)
+	# Коллизия строится там же, где меши: точная по форме (Sphere/Cylinder/
+	# Wedge/Torus), единичного размера — масштаб даёт block.scale.
+	shape.shape = BlockShapes.create_collision_shape(shape_name)
 	shape.position = Vector3.ZERO
 	body.add_child(shape)
 	block.add_child(body)
-
-# Коллизия точно по форме блока (игровой режим): Cube -> бокс, Sphere -> сфера,
-# Cylinder -> цилиндр, Wedge -> выпуклая оболочка PrismMesh, Torus -> тримеш.
-# Все формы единичные — масштаб даёт block.scale.
-static func _make_collision_shape(shape_name: String) -> Shape3D:
-	match shape_name:
-		"Sphere":
-			var s = SphereShape3D.new()
-			s.radius = 0.5
-			return s
-		"Cylinder":
-			var s = CylinderShape3D.new()
-			s.radius = 0.5
-			s.height = 1.0
-			return s
-		"Wedge":
-			# Выпуклая оболочка по НАШЕМУ замкнутому клину: у PrismMesh
-			# открыто основание, и оболочка выходила неполной.
-			var mesh := make_wedge_mesh()
-			var convex := mesh.create_convex_shape()
-			if convex != null:
-				return convex
-		"Torus":
-			# Низкополигональный тор: у выпуклой оболочки дырка залилась бы диском
-			var m = TorusMesh.new()
-			m.rings = 24
-			m.ring_segments = 12
-			m.inner_radius = 0.35
-			m.outer_radius = 0.55
-			var tri = m.create_trimesh_shape()
-			if tri != null:
-				return tri
-		"SpawnBlock":
-			# ЕДИНИЧНАЯ коробка: толщина приходит от block.scale.y.
-			#
-			# Раньше здесь возвращалась СПЛЮСНУТАЯ коробка (0.1 по Y). Но
-			# коллайдер — ребёнок блока и масштабируется ВМЕСТЕ с ним, так
-			# что размер применялся ДВАЖДЫ: 0.1 × scale.y. При scale.y = 0.1
-			# получалось 0.01 м — крошечный хитбокс в центре блока, и на
-			# площадку нельзя было встать.
-			var spawn_box = BoxShape3D.new()
-			spawn_box.size = Vector3.ONE
-			return spawn_box
-		"SeatBlock":
-			# ЕДИНИЧНАЯ коробка по той же причине.
-			var seat_box = BoxShape3D.new()
-			seat_box.size = Vector3.ONE
-			return seat_box
-		_:
-			pass
-	# Fallback (Cube, Capsule и неизвестные формы): единичный бокс
-	var box = BoxShape3D.new()
-	box.size = Vector3.ONE
-	return box
 
 # Собирает ВСЕ блоки-дети (MeshInstance3D) в данные формата редактора
 # (верхний регистр ключей). Используется при возврате из игры в редактор.

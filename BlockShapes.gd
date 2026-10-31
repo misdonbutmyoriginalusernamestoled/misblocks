@@ -82,10 +82,14 @@ static func create_collision_shape(shape_name: String, mesh: Mesh = null) -> Sha
 			s.height = 1.0
 			return s
 		"Wedge":
-			if mesh != null:
-				var convex = mesh.create_convex_shape()
-				if convex != null:
-					return convex
+			# Выпуклая оболочка по НАШЕМУ замкнутому клину: у PrismMesh
+			# открыто основание, и оболочка выходила неполной.
+			# mesh может быть не передан (например, коллайдер строится
+			# отдельно от меша) — тогда клин строится здесь же.
+			var wedge: Mesh = mesh if mesh != null else make_wedge_mesh()
+			var convex := wedge.create_convex_shape()
+			if convex != null:
+				return convex
 		"Torus":
 			var tm = TorusMesh.new()
 			tm.rings = 24
@@ -97,8 +101,11 @@ static func create_collision_shape(shape_name: String, mesh: Mesh = null) -> Sha
 				return tri
 		"SpawnBlock":
 			# Единичная коробка: толщина приходит от block.scale.y.
-			# Коллайдер масштабируется вместе с блоком, поэтому тонкость
-			# задаётся масштабом, а не размером шейпа.
+			#
+			# Коллайдер — ребёнок блока и масштабируется ВМЕСТЕ с ним.
+			# Сплюснутая коробка (0.1 по Y) применяла размер ДВАЖДЫ:
+			# 0.1 × scale.y = 0.01 м при scale.y = 0.1, то есть крошечный
+			# хитбокс в центре, и на площадку нельзя было встать.
 			var spawn_box = BoxShape3D.new()
 			spawn_box.size = Vector3.ONE
 			return spawn_box
