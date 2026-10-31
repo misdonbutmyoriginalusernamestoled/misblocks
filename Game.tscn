@@ -1,0 +1,19 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://GameRoot.gd" id="1_game"]
+[ext_resource type="Script" path="res://Hud.gd" id="2_hud"]
+
+[node name="Game" type="Node3D"]
+script = ExtResource("1_game")
+
+[node name="World" type="Node3D" parent="."]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+rotation = Vector3(-0.8, 0.6, 0)
+light_energy = 1.5
+shadow_enabled = true
+
+[node name="HUD" type="CanvasLayer" parent="."]
+script = ExtResource("2_hud")

@@ -1,0 +1,58 @@
+; Engine configuration file.
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+;
+; Format:
+;   [section] ; section goes between []
+;   param=value ; assign values to parameters
+
+config_version=5
+
+[animation]
+
+compatibility/default_parent_skeleton_in_mesh_instance_3d=true
+
+[application]
+
+config/name="MisBlocks"
+config/description="Create and be inspired!
+
+Create your dream home, cool city, or cozy room! Create any game you want, have fun with your friends!"
+config/version="0.3 ALPHA"
+run/main_scene="uid://121qesgfpl05"
+config/features=PackedStringArray("4.7", "Forward Plus")
+run/max_fps=180
+boot_splash/bg_color=Color(2.7374364e-07, 0.16848063, 0.03979684, 1)
+boot_splash/stretch_mode=0
+boot_splash/use_filter=false
+boot_splash/image="uid://ruvprdvrl84q"
+config/icon="uid://ruvprdvrl84q"
+
+[autoload]
+
+ProjectSignals="*uid://b43d4wdq16xlk"
+NetworkManager="*res://NetworkManager.gd"
+
+[display]
+
+window/size/viewport_height=640
+window/vsync/vsync_mode=0
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/Gizmo3DScript/plugin.cfg")
+
+[input_devices]
+
+pointing/emulate_touch_from_mouse=true
+
+[physics]
+
+common/physics_ticks_per_second=180
+
+[rendering]
+
+textures/canvas_textures/default_texture_repeat=2
+renderer/rendering_method="mobile"
+anti_aliasing/quality/msaa_3d=3
+anti_aliasing/quality/screen_space_aa=2

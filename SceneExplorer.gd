@@ -1,0 +1,1238 @@
+extends Tree
+class_name SceneExplorer
+
+# ==================== SceneExplorer.gd ====================
+# Дерево мира: сущности (Model/Group), блоки и скрипты + контекстное меню
+# по ПКМ (Copy/Paste/Cut/Copy+Paste/Rename/Remove/Copy Parameters).
+# Rename — мини-окно: заголовок, поле и Cancel (F2 или двойной клик).
+
+# Плавное появление попапов (контекстное меню, окно переименования)
+const PopupFade = preload("res://PopupFade.gd")
+
+var blocks = []
+var selected_id = ""
+var hovered_item: TreeItem = null
+var _updating = false
+# Состояние нажатия ЛКМ: клик по элементу, уже входящему в мультивыбор,
+# может быть началом перетаскивания — выбор не сбрасываем до отпускания.
+var _press_item: TreeItem = null
+var _press_was_multi := false
+# Идёт мультивыбор (Ctrl/Shift+клик). Пока флаг поднят, _on_item_selected
+# НЕ отправляет одиночный выбор: Tree испускает item_selected на каждый
+# select(), и без этого выделение сбрасывалось к одному объекту.
+var _multi_selecting := false
+var _context_item_id = ""
+# Скрипты MisLua: массив словарей {Id, Name, ParentId, Source, Enabled}.
+var scripts: Array = []
+var selected_script_id = ""
+var _context_item_type = ""
+var _context_parent_id = ""
+# Сущности Model/Group: {Id, Type, Name, ParentId}
+var entities: Array = []
+var selected_entity_id = ""
+var search_query: String = ""
+
+signal block_selected(block_id: String)
+signal block_copy_requested(block_id: String)
+signal block_cut_requested(block_id: String)
+signal block_paste_requested()
+signal block_duplicate_requested(block_id: String, at_original: bool)
+signal block_rename_requested(block_id: String)
+signal block_remove_requested(block_id: String)
+signal block_copy_params_requested(block_id: String)
+# Новый блок из пункта «Add Element» (parent_id: сущность-родитель или "")
+signal block_add_requested(shape_name: String, parent_id: String)
+signal script_selected(script_id: String)
+# parent_block_id: Id блока-владельца ("" = мировой скрипт)
+signal script_new_requested(parent_block_id: String)
+signal script_rename_requested(script_id: String)
+signal script_delete_requested(script_id: String)
+# Сущности Model/Group
+signal entity_selected(entity_id: String)
+signal entity_rename_requested(entity_id: String)
+signal entity_remove_requested(entity_id: String)
+signal entity_add_requested(entity_type: String)
+# Раздел Lighting (время суток и глобальное освещение)
+signal lighting_selected()
+# Копирование модели (Copy+Paste из контекстного меню)
+signal entity_duplicate_requested(entity_id: String)
+# Разгруппировка модели (блоки обратно в мир/родителю, сущность удаляется)
+signal entity_ungroup_requested(entity_id: String)
+# Group: сгруппировать текущее выделение (обрабатывает EditorUIBuilder)
+signal group_selection_requested()
+# Множественный выбор (блоки; "E:" + id = сущность -> разворачивается в члены)
+signal multi_objects_selected(ids: Array)
+# Перетаскивание: ids -> новый родитель ("" = мир)
+signal reparent_requested(ids: Array, parent_id: String)
+# Инлайн-ренейм (имя уже введено прямо в дереве)
+signal block_rename_inline_requested(block_id: String, new_name: String)
+signal script_rename_inline_requested(script_id: String, new_name: String)
+signal entity_rename_inline_requested(entity_id: String, new_name: String)
+
+# id пунктов контекстного меню
+const CTX_COPY = 10
+const CTX_PASTE = 11
+const CTX_CUT = 12
+const CTX_CP = 20
+const CTX_CP_ORIG = 21
+const CTX_UNGROUP = 22
+const CTX_GROUP = 23
+const CTX_RENAME = 14
+const CTX_REMOVE = 15
+const CTX_COPY_PARAMS = 16
+const CTX_SCRIPT_NEW = 30
+const CTX_SCRIPT_RENAME = 31
+const CTX_SCRIPT_DELETE = 32
+# Пункт «Add Element»: Script + формы блоков (подменю)
+const CTX_ADD_SCRIPT = 40
+const CTX_ADD_CUBE = 41
+const CTX_ADD_SPHERE = 42
+const CTX_ADD_CYLINDER = 43
+const CTX_ADD_WEDGE = 44
+const CTX_ADD_TORUS = 45
+# Сущности Model/Group/Light и компоненты в подменю «Add Element»
+const CTX_ADD_MODEL = 50
+const CTX_ADD_GROUP = 51
+const CTX_ADD_LIGHT = 52
+const CTX_ADD_SOUND = 53
+const CTX_ADD_TEXT = 54
+const CTX_ADD_CLICK = 55
+
+# Формы, доступные в подменю «Add Element» (без Capsule, как в тулбаре)
+const ADD_SHAPES = ["Cube", "Sphere", "Cylinder", "Wedge", "Torus"]
+
+var context_menu: PopupMenu
+
+# --- ренейм: мини-окно (заголовок Rename + поле + Cancel) ---
+var _rename_popup: PopupPanel = null
+var _rename_field: LineEdit = null
+var _rename_item: TreeItem = null
+var _editing := false
+var _context_item: TreeItem = null
+
+func _ready():
+	columns = 1
+	column_titles_visible = false
+	item_selected.connect(_on_item_selected)
+	item_activated.connect(_on_item_activated)
+	# SELECT_MULTI нужен для ВИЗУАЛЬНОЙ подсветки нескольких строк и работы
+	# get_next_selected. Сам выбор полностью управляем вручную в _gui_input:
+	# обычный клик — один элемент (deselect_all + select), Ctrl/Shift+клик —
+	# добавление в мультивыбор. Tree свои нажатия не обрабатывает (accept).
+	select_mode = Tree.SELECT_MULTI
+	# Дроп только НА элемент (без «между»): перетаскивание на модель надёжнее,
+	# и колесо прокрутки не сбивает цель при большом дереве.
+	drop_mode_flags = Tree.DROP_MODE_ON_ITEM
+	# Перетаскивание элементов на другие (смена родителя)
+	set_drag_forwarding(
+		Callable(self, "_get_drag_data"),
+		Callable(self, "_can_drop_data"),
+		Callable(self, "_drop_data"))
+	
+	mouse_entered.connect(_on_mouse_entered_tree)
+	mouse_exited.connect(_on_mouse_exited_tree)
+	
+	_build_tree_theme()
+	_build_context_menu()
+
+func _build_tree_theme():
+	var flat_style = StyleBoxFlat.new()
+	flat_style.corner_radius_top_left = 0
+	flat_style.corner_radius_top_right = 0
+	flat_style.corner_radius_bottom_left = 0
+	flat_style.corner_radius_bottom_right = 0
+	
+	var bg = flat_style.duplicate()
+	bg.bg_color = Color(0.08, 0.08, 0.08)
+	add_theme_stylebox_override("bg", bg)
+	
+	var normal = flat_style.duplicate()
+	normal.bg_color = Color(0.08, 0.08, 0.08)
+	add_theme_stylebox_override("normal", normal)
+	
+	var hover = flat_style.duplicate()
+	hover.bg_color = Color(0.15, 0.15, 0.15)
+	add_theme_stylebox_override("hover", hover)
+	
+	var selected = flat_style.duplicate()
+	selected.bg_color = Color(0.2, 0.2, 0.25)
+	add_theme_stylebox_override("selected", selected)
+	
+	var selected_focus = flat_style.duplicate()
+	selected_focus.bg_color = Color(0.2, 0.2, 0.25)
+	add_theme_stylebox_override("selected_focus", selected_focus)
+	
+	var selected_hover = flat_style.duplicate()
+	selected_hover.bg_color = Color(0.2, 0.2, 0.25)
+	add_theme_stylebox_override("selected_hover", selected_hover)
+	
+	add_theme_color_override("font_color", Color(0.85, 0.85, 0.85))
+	add_theme_color_override("font_selected_color", Color(1.0, 1.0, 1.0))
+	add_theme_color_override("font_hover_color", Color(1.0, 1.0, 1.0))
+	# Иконки дерева: текстура 64px (svg/scale=4) — рисуем строго в 16px,
+	# иначе строки Explorer становятся исполинскими.
+	add_theme_constant_override("icon_max_width", 16)
+	add_theme_constant_override("icon_max_height", 16)
+
+func _icon(name: String) -> Texture2D:
+	var path = "res://icons/" + name + ".svg"
+	if ResourceLoader.exists(path):
+		return load(path)
+	return null
+
+# Иконка блока по типу формы: Cube->cube.svg, Sphere->sphere.svg и т.д.
+# Неизвестные/новые формы получают иконку куба как fallback.
+func _icon_for_shape(shape: String) -> Texture2D:
+	var name = shape.to_lower()
+	if not ["cube", "sphere", "cylinder", "wedge", "torus"].has(name):
+		name = "cube"
+	return _icon(name)
+
+func _style_popup(popup: PopupMenu):
+	popup.add_theme_stylebox_override("panel", Stylesheet.popup_menu_style())
+	popup.add_theme_stylebox_override("normal", Stylesheet.popup_item_normal())
+	popup.add_theme_stylebox_override("hover", Stylesheet.popup_item_hover())
+	popup.add_theme_stylebox_override("pressed", Stylesheet.popup_item_pressed())
+	popup.add_theme_stylebox_override("separator", Stylesheet.popup_separator())
+	popup.add_theme_color_override("font_color", Stylesheet.POPUP_TEXT_COLOR)
+	# Иконки пунктов меню - 16px
+	popup.add_theme_constant_override("icon_max_width", 16)
+	popup.add_theme_constant_override("icon_max_height", 16)
+
+func _build_context_menu():
+	context_menu = PopupMenu.new()
+	context_menu.name = "BlockContextMenu"
+	_style_popup(context_menu)
+	
+	# «Add Element» — как в Roblox Studio: подменю с Script и всеми формами блоков.
+	# Script добавляется ребёнком элемента под курсором, блок — на уровне мира.
+	var add_menu = PopupMenu.new()
+	add_menu.name = "AddElementMenu"
+	_style_popup(add_menu)
+	add_menu.add_icon_item(_icon("script"), "Script", CTX_ADD_SCRIPT)
+	add_menu.add_separator()
+	for i in ADD_SHAPES.size():
+		add_menu.add_icon_item(_icon_for_shape(ADD_SHAPES[i]), ADD_SHAPES[i], CTX_ADD_CUBE + i)
+	add_menu.add_separator()
+	# Тип сущности только Model: компонент Group убран — он дублировал Model
+	# и путал выбор. Группировка блоков осталась отдельным пунктом «Group»
+	# в главном меню (CTX_GROUP) и создаёт Model.
+	add_menu.add_icon_item(_icon("model"), "Model", CTX_ADD_MODEL)
+	add_menu.add_icon_item(_icon("light"), "Light", CTX_ADD_LIGHT)
+	add_menu.add_icon_item(_icon("sound"), "Sound", CTX_ADD_SOUND)
+	add_menu.add_icon_item(_icon("textlabel"), "TextLabel", CTX_ADD_TEXT)
+	add_menu.add_icon_item(_icon("clickdetector"), "ClickDetector", CTX_ADD_CLICK)
+	context_menu.add_child(add_menu)
+	context_menu.add_submenu_item("Add Element", "AddElementMenu")
+	context_menu.add_separator()
+	
+	context_menu.add_icon_item(_icon("copy"), "Copy", CTX_COPY, KEY_C | KEY_MASK_CTRL)
+	context_menu.add_icon_item(_icon("paste"), "Paste", CTX_PASTE, KEY_V | KEY_MASK_CTRL)
+	context_menu.add_icon_item(_icon("cut"), "Cut", CTX_CUT, KEY_X | KEY_MASK_CTRL)
+	
+	var cp_menu = PopupMenu.new()
+	cp_menu.name = "CopyPasteMenu"
+	_style_popup(cp_menu)
+	cp_menu.add_icon_item(_icon("duplicate"), "Copy+Paste", CTX_CP, KEY_D | KEY_MASK_CTRL)
+	cp_menu.add_icon_item(_icon("duplicate"), "Copy+Paste in Original Location", CTX_CP_ORIG)
+	context_menu.add_child(cp_menu)
+	context_menu.add_submenu_item("Copy+Paste", "CopyPasteMenu")
+	# Ungroup: только для Model/Group (в остальных случаях пункт неактивен)
+	context_menu.add_icon_item(_icon("group"), "Ungroup", CTX_UNGROUP)
+	# Group: сгруппировать блоки/выделение (для блоков, скриптов и корня)
+	context_menu.add_icon_item(_icon("model"), "Group", CTX_GROUP, KEY_G | KEY_MASK_CTRL)
+	
+	# Rename/Remove универсальны: действуют и на блоки, и на скрипты, и на сущности
+	context_menu.add_icon_item(_icon("edit"), "Rename", CTX_RENAME, KEY_F2)
+	context_menu.add_icon_item(_icon("remove"), "Remove", CTX_REMOVE, KEY_DELETE)
+	context_menu.add_separator()
+	context_menu.add_icon_item(_icon("open"), "Copy Parameters", CTX_COPY_PARAMS)
+	context_menu.add_separator()
+	context_menu.add_icon_item(_icon("add"), "New Script", CTX_SCRIPT_NEW)
+	
+	context_menu.id_pressed.connect(_on_context_action)
+	cp_menu.id_pressed.connect(_on_context_action)
+	add_menu.id_pressed.connect(_on_context_action)
+	add_child(context_menu)
+
+func _on_mouse_entered_tree():
+	pass
+
+func _on_mouse_exited_tree():
+	hovered_item = null
+
+func update_blocks(new_blocks: Array):
+	blocks = new_blocks
+	_rebuild_tree()
+
+func update_scripts(new_scripts: Array):
+	scripts = new_scripts
+	_rebuild_tree()
+
+func update_entities(new_entities: Array):
+	entities = new_entities
+	_rebuild_tree()
+
+
+# ==================== ФОКУСИРОВКА ====================
+#
+# Прокручивает дерево к объекту, раскрывает всех его родителей и
+# подсвечивает строку. Нужно после выделения в 3D, добавления, дубля и
+# любых действий: иначе объект «теряется» где-то в длинном списке.
+
+# Находит TreeItem по id объекта (блок/сущность/скрипт).
+func _find_item_by_id(target_id: String) -> TreeItem:
+	if target_id == "":
+		return null
+	var stack: Array = []
+	var r := get_root()
+	if r != null:
+		stack.append(r)
+	while not stack.is_empty():
+		var it: TreeItem = stack.pop_back()
+		if _item_id(it) == target_id:
+			return it
+		var ch := it.get_first_child()
+		while ch != null:
+			stack.append(ch)
+			ch = ch.get_next()
+	return null
+
+
+# Прокручивает к объекту и подсвечивает его.
+#
+# РОДИТЕЛЕЙ НЕ РАСКРЫВАЕМ.
+#
+# Раньше здесь стояло `p.collapsed = false` для всех родителей — и это
+# ломало свёртывание: клик по стрелке тоже даёт item_selected, редактор
+# звал focus_object, и модель тут же разворачивалась обратно. Свернуть
+# дерево было невозможно.
+#
+# Теперь фокус ТОЛЬКО прокручивает и выделяет. Если объект внутри
+# свёрнутой модели — Tree сам покажет его при выделении (scroll_to_item
+# раскрывает ветку по пути), а сама модель остаётся свёрнутой, пока
+# пользователь её не раскроет.
+func focus_object(focus_id: String, need_scroll: bool = true) -> bool:
+	var it := _find_item_by_id(focus_id)
+	if it == null:
+		print("🎯 focus_object: '", focus_id, "' НЕ НАЙДЕН в дереве")
+		return false
+	print("🎯 focus_object: '", focus_id, "' найден, scroll=", need_scroll)
+	_skip_single_emit = true
+	deselect_all()
+	it.select(0)
+	_skip_single_emit = false
+	if need_scroll:
+		scroll_to_item(it)
+	return true
+
+
+# Флаг: пропустить отправку одиночного выбора при программном select().
+var _skip_single_emit := false
+
+
+# ---------------------------------------------------------------- дерево
+
+func _rebuild_tree():
+	if _updating:
+		return
+	_updating = true
+	_finish_edit()
+	
+	# СВЁРНУТОСТЬ МОДЕЛЕЙ ПЕРЕЖИВАЕТ ПЕРЕСТРОЙКУ.
+	#
+	# clear() уничтожает все TreeItem, поэтому раскрытые/свёрнутые ветки
+	# терялись, и модели снова разворачивались сами. Состояние копится в
+	# _collapsed_persist и восстанавливается после построения. При первом
+	# же построении (дерево пустое) поле остаётся пустым — блокировок нет.
+	var collapsed_ids := _collect_collapsed_ids()
+	
+	clear()
+	hovered_item = null
+	# ДИАГНОСТИКА: что реально лежит в списках на момент отрисовки.
+	# Без неё «модель есть, детей нет» нельзя отличить от «parent_id пуст».
+	var with_pid := 0
+	for b in blocks:
+		if is_instance_valid(b) and str(b.get_meta("parent_id", "")) != "":
+			with_pid += 1
+	print("🌳 rebuild_tree: blocks=", blocks.size(), " with parent_id=", with_pid,
+			" entities=", entities.size(), " scripts=", scripts.size())
+	for b in blocks:
+		if is_instance_valid(b):
+			print("     block ", b.get_meta("id", "?"), " parent_id='",
+					b.get_meta("parent_id", ""), "'")
+	for e in entities:
+		print("     entity ", e.get("Type", "?"), " id=", e.get("Id", "?"),
+				" parent='", e.get("ParentId", ""), "'")
+	
+	var root = create_item()
+	root.set_text(0, "World")
+	root.set_meta("type", "root")
+	
+	# --- Сущности Model/Group: сначала верхний уровень, затем вложенные ---
+	var placed := {}
+	for e in entities:
+		if str(e.get("ParentId", "")) != "":
+			continue
+		_append_entity_item(root, e, placed)
+	# «Осиротевшие» (родитель не найден/удалён) — тоже на верхний уровень.
+	# Если ParentId указывает на существующий объект (блок/сущность), элемент
+	# добавится туда как ребёнок (например, Light-компонент блока или модели).
+	for e in entities:
+		if not placed.has(str(e.get("Id", ""))):
+			var pid := str(e.get("ParentId", ""))
+			if pid != "" and _object_exists(pid):
+				continue
+			_append_entity_item(root, e, placed)
+	
+	# --- Блоки БЕЗ родителя: прямо под "World" (групп форм больше нет) ---
+	for block in blocks:
+		if not is_instance_valid(block):
+			continue
+		if str(block.get_meta("parent_id", "")) != "":
+			continue  # блок принадлежит сущности
+		_append_block_item(root, block, placed)
+	
+	# Мировые скрипты (ParentId пуст) — дети корня "World"
+	for s in scripts:
+		if typeof(s) != TYPE_DICTIONARY:
+			continue
+		if str(s.get("ParentId", "")) != "":
+			continue
+		_append_script_item(root, s)
+
+	# Раздел Lighting (глобальное освещение: время суток) — отдельный корень
+	# дерева (не ребёнок World), как и раздел "World".
+	var light_root = create_item()
+	light_root.set_text(0, "Lighting")
+	light_root.set_icon(0, _icon("light"))
+	light_root.set_meta("type", "lighting")
+	
+	# ВОССТАНАВЛИВАЕМ СВЁРНУТЫЕ ВЕТКИ
+	_apply_collapsed_ids(collapsed_ids)
+	if search_query != "":
+		_apply_search_filter()
+	
+	_updating = false
+
+
+# Собирает id СВЁРНУТЫХ узлов (модели, блоки с детьми) до перестройки.
+#
+# РЕЗУЛЬТАТ КОПИТСЯ В ПОЛЕ _collapsed_persist.
+#
+# clear() уничтожает TreeItem, поэтому состояние «свёрнуто» существует
+# только до перестройки. Запоминать в ЛОКАЛЬНОЙ переменной недостаточно:
+# update_blocks/update_scripts/update_entities вызывают _rebuild_tree по
+# три раза подряд, и второй вызов не видел бы, что пользователь свернул
+# модель при первом. Поле живёт между вызовами.
+func _collect_collapsed_ids() -> Dictionary:
+	var stack: Array = []
+	var r := get_root()
+	if r != null:
+		stack.append(r)
+	while not stack.is_empty():
+		var it: TreeItem = stack.pop_back()
+		# Свёрнутый = есть дети, но узел закрыт
+		if it.get_child_count() > 0 and it.collapsed:
+			var id := _item_id(it)
+			if id != "":
+				_collapsed_persist[id] = true
+		# Развёрнутый вручную — убираем из списка свёрнутых
+		if it.get_child_count() > 0 and not it.collapsed:
+			var id2 := _item_id(it)
+			if id2 != "":
+				_collapsed_persist.erase(id2)
+		var ch := it.get_first_child()
+		while ch != null:
+			stack.append(ch)
+			ch = ch.get_next()
+	return _collapsed_persist.duplicate()
+
+
+# Проставляет свёрнутость узлам по их id после перестройки.
+func _apply_collapsed_ids(collapsed: Dictionary) -> void:
+	if collapsed.is_empty():
+		return
+	var stack: Array = []
+	var r := get_root()
+	if r != null:
+		stack.append(r)
+	while not stack.is_empty():
+		var it: TreeItem = stack.pop_back()
+		var id := _item_id(it)
+		if id != "" and collapsed.has(id):
+			it.collapsed = true
+		var ch := it.get_first_child()
+		while ch != null:
+			stack.append(ch)
+			ch = ch.get_next()
+
+
+# id объекта, привязанный к TreeItem (блок/сущность/скрипт).
+#
+# Узлы хранят разные метки: "entity_id", "block_id", "script_id".
+# Возвращает первый непустой.
+func _item_id(it: TreeItem) -> String:
+	for key in ["entity_id", "block_id", "script_id", "id"]:
+		if it.has_meta(key):
+			var v := str(it.get_meta(key))
+			if v != "":
+				return v
+	return ""
+
+# Существует ли объект с данным id (блок или сущность)?
+func _object_exists(target_id: String) -> bool:
+	if target_id == "":
+		return true
+	for e in entities:
+		if str(e.get("Id", "")) == target_id:
+			return true
+	for b in blocks:
+		if is_instance_valid(b) and b.has_meta("id") and str(b.get_meta("id")) == target_id:
+			return true
+	return false
+
+# Элемент сущности Model/Group + её дети (блоки, скрипты, вложенные сущности)
+func _append_entity_item(parent_item: TreeItem, e: Dictionary, placed: Dictionary):
+	var eid := str(e.get("Id", ""))
+	if eid == "" or placed.has(eid):
+		return
+	placed[eid] = true
+	var etype := str(e.get("Type", "Model"))
+	var ename := str(e.get("Name", etype))
+	var item := create_item(parent_item)
+	if item == null:
+		return
+	item.set_text(0, ename + " (" + etype + ")")
+	item.set_icon(0, _icon(etype.to_lower()))
+	item.set_meta("type", "entity")
+	item.set_meta("entity_id", eid)
+	item.set_meta("entity_type", etype)
+	item.set_meta("raw_name", ename)
+	# СВЁРНУТОСТЬ НЕ НАВЯЗЫВАЕМ.
+	#
+	# Раньше здесь стояло item.collapsed = false — модель принудительно
+	# раскрывалась при каждой перестройке дерева, и свернуть её было
+	# невозможно: следующий же rebuild возвращал её в развёрнутое
+	# состояние. Теперь свёрнутость восстанавливает _apply_collapsed_ids.
+	if eid == selected_entity_id:
+		item.select(0)
+	
+	# Блоки-дети (ParentId == eid)
+	var kids := 0
+	for block in blocks:
+		if not is_instance_valid(block):
+			continue
+		if str(block.get_meta("parent_id", "")) == eid:
+			_append_block_item(item, block, placed)
+			kids += 1
+	print("🧩 entity «", ename, "» (", eid, "): ", kids, " child blocks, ",
+			entities.size(), " entities, ", blocks.size(), " blocks in explorer")
+	# Скрипты-дети (ParentId == eid)
+	for s in scripts:
+		if typeof(s) != TYPE_DICTIONARY:
+			continue
+		if str(s.get("ParentId", "")) == eid:
+			_append_script_item(item, s)
+	# Вложенные сущности
+	for e2 in entities:
+		if str(e2.get("ParentId", "")) == eid:
+			_append_entity_item(item, e2, placed)
+
+func _append_block_item(parent_item: TreeItem, block, placed: Dictionary):
+	var block_item = create_item(parent_item)
+	if block_item == null:
+		return
+	var block_id = ""
+	if block.has_meta("id"):
+		block_id = block.get_meta("id")
+	var block_name = "Block"
+	if block.has_meta("name"):
+		block_name = block.get_meta("name")
+	
+	var pos = block.position
+	block_item.set_text(0, block_name + " [" + str(pos.x) + ", " + str(pos.y) + ", " + str(pos.z) + "]")
+	block_item.set_icon(0, _icon_for_shape(str(block.get_meta("type", "Cube"))))
+	block_item.set_meta("type", "block")
+	block_item.set_meta("block_id", block_id)
+	block_item.set_meta("block_ref", block)
+	block_item.set_meta("raw_name", block_name)
+	# НЕ принудительно раскрываем: свёрнутость восстанавливается
+	# в _rebuild_tree через _apply_collapsed_ids. Раньше здесь стояло
+	# collapsed = false, и любой блок с детьми (скрипт/свет) всегда
+	# оказывался развёрнутым — свернуть было невозможно.
+	
+	# Блоки-дети (ParentId == block_id) — блок-в-блоке, рекурсивно
+	for child in blocks:
+		if not is_instance_valid(child):
+			continue
+		if str(child.get_meta("parent_id", "")) == block_id:
+			_append_block_item(block_item, child, placed)
+	# Скрипты-дети блока (ParentId == block_id)
+	for s in scripts:
+		if typeof(s) != TYPE_DICTIONARY:
+			continue
+		if str(s.get("ParentId", "")) != block_id:
+			continue
+		_append_script_item(block_item, s)
+	# Компоненты блока (Light/Sound/TextLabel/ClickDetector) — дети блока
+	for e in entities:
+		if typeof(e) != TYPE_DICTIONARY:
+			continue
+		if ["Light", "Sound", "TextLabel", "ClickDetector"].has(str(e.get("Type", ""))) \
+				and str(e.get("ParentId", "")) == block_id:
+			_append_entity_item(block_item, e, placed)
+	
+	if block_id == selected_id:
+		block_item.select(0)
+
+func _append_script_item(parent_item: TreeItem, s: Dictionary):
+	var s_id = str(s.get("Id", ""))
+	var s_item = create_item(parent_item)
+	if s_item == null:
+		return
+	s_item.set_text(0, str(s.get("Name", "Script")))
+	s_item.set_icon(0, _icon("script"))
+	s_item.set_meta("type", "script")
+	s_item.set_meta("script_id", s_id)
+	s_item.set_meta("parent_block_id", str(s.get("ParentId", "")))
+	s_item.set_meta("raw_name", str(s.get("Name", "Script")))
+	s_item.collapsed = false
+	if s_id == selected_script_id:
+		s_item.select(0)
+
+func _on_item_selected():
+	if _updating:
+		print("⚠️ _on_item_selected skipped (_updating stuck?)")
+		return
+	# ПРОГРАММНЫЙ ВЫБОР (focus_object) не должен рассылать сигналы:
+	# он вызывается ПОСЛЕ выделения в 3D, и отправка block_selected
+	# снова запустила бы цепочку выбора — выделение «прыгало» бы.
+	if _skip_single_emit:
+		return
+	# ВО ВРЕМЯ МУЛЬТИВЫБОРА не шлём одиночный выбор.
+	#
+	# Tree испускает item_selected на КАЖДЫЙ select()/deselect(), в том числе
+	# при Ctrl+клике. Без этой проверки обработчик отправлял block_selected
+	# с одним id, редактор сбрасывал выделение к одному объекту — и в
+	# Explorer подсвечивалась одна строка вместо нескольких.
+	if _multi_selecting:
+		return
+	var selected = get_selected()
+	if selected == null:
+		return
+	# SELECT_SINGLE гарантирует: после обычного клика выбран ровно один
+	# элемент (Tree сам снимает остальных). Отправляем его наружу.
+	_sync_and_emit(selected)
+
+func _count_selected() -> int:
+	var n := 0
+	var it := get_next_selected(null)
+	while it != null:
+		n += 1
+		it = get_next_selected(it)
+	return n
+
+func _emit_multi_selection():
+	var ids: Array = []
+	var it := get_next_selected(null)
+	while it != null:
+		var t := str(it.get_meta("type", ""))
+		if t == "block":
+			ids.append(str(it.get_meta("block_id", "")))
+		elif t == "entity":
+			ids.append("E:" + str(it.get_meta("entity_id", "")))
+		it = get_next_selected(it)
+	if not ids.is_empty():
+		print("🎯 Explorer -> multi: ", ids)
+		multi_objects_selected.emit(ids)
+
+func _sync_and_emit(item: TreeItem):
+	# Во время мультивыбора одиночный выбор не отправляем: он сбросил бы
+	# выделение к одному объекту (см. _multi_selecting).
+	if _multi_selecting:
+		return
+	# ПОМЕТКА «ВЫБОР ПРИШЁЛ ОТ КЛИКА В ДЕРЕВЕ».
+	#
+	# _on_block_selected затем зовёт focus_object(), который РАСКРЫВАЕТ
+	# родителей и прокручивает к объекту. Если пользователь только что
+	# СВЕРНУЛ модель, клик по стрелке тоже даёт item_selected — и фокус
+	# тут же разворачивал её обратно: «не могу закрыть стрелочкой».
+	#
+	# Флаг взводится на время отправки сигнала: редактор видит его и
+	# пропускает раскрытие/прокрутку — пользователь и так смотрит в дерево.
+	_came_from_explorer_click = true
+	var item_type = item.get_meta("type", "")
+	if item_type == "block":
+		var block_id = item.get_meta("block_id", "")
+		if block_id != "":
+			selected_id = block_id
+			selected_entity_id = ""
+			print("📦 Explorer -> block_selected: ", block_id)
+			block_selected.emit(block_id)
+	elif item_type == "script":
+		var script_id = item.get_meta("script_id", "")
+		if script_id != "":
+			selected_script_id = script_id
+			script_selected.emit(script_id)
+	elif item_type == "entity":
+		var entity_id = item.get_meta("entity_id", "")
+		if entity_id != "":
+			selected_entity_id = entity_id
+			selected_id = ""
+			print("🧩 Explorer -> entity_selected: ", entity_id)
+			entity_selected.emit(entity_id)
+	elif item_type == "lighting":
+		selected_entity_id = ""
+		selected_id = ""
+		print("💡 Explorer -> lighting selected")
+		lighting_selected.emit()
+	_came_from_explorer_click = false
+
+
+# true, пока отправляется выбор, инициированный КЛИКОМ в дереве.
+# Читается редактором: в этом случае фокус/раскрытие не нужны.
+var _came_from_explorer_click := false
+
+# Свёрнутые узлы (id -> true). Живёт МЕЖДУ перестройками дерева.
+#
+# clear() в _rebuild_tree уничтожает все TreeItem вместе с их состоянием
+# collapsed. Без этого поля пользователь не мог свернуть модель: тройная
+# перестройка (entities -> scripts -> blocks) сбрасывала состояние.
+var _collapsed_persist: Dictionary = {}
+
+
+func came_from_explorer_click() -> bool:
+	return _came_from_explorer_click
+
+func _on_item_activated():
+	# Двойной клик по элементу — ренейм-попап
+	if _updating:
+		return
+	_start_inline_rename(get_selected())
+
+# ------------------------------------------------------------ ренейм-попап
+
+# Ренейм — мини-окно: заголовок «Rename», поле ввода и кнопка Cancel.
+# Enter — применить, Esc / Cancel / клик вне — отмена. Позиция — глобальная
+# позиция элемента (как у контекстного меню).
+func _build_rename_popup():
+	if _rename_popup != null:
+		return
+	_rename_popup = PopupPanel.new()
+	_rename_popup.name = "RenamePopup"
+	_rename_popup.add_theme_stylebox_override("panel", Stylesheet.popup_menu_style())
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 6)
+	var title := Label.new()
+	title.text = "Rename"
+	title.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT_HOVER)
+	title.add_theme_font_size_override("font_size", 14)
+	_rename_field = LineEdit.new()
+	_rename_field.custom_minimum_size = Vector2(160, 0)
+	_rename_field.add_theme_stylebox_override("normal", Stylesheet.line_edit_normal())
+	_rename_field.add_theme_stylebox_override("focus", Stylesheet.line_edit_focus())
+	_rename_field.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
+	_rename_field.add_theme_color_override("caret_color", Stylesheet.BUTTON_TEXT_HOVER)
+	_rename_field.text_submitted.connect(_on_edit_submitted)
+	_rename_field.focus_exited.connect(_on_edit_cancelled)
+	_rename_field.gui_input.connect(_on_edit_gui_input)
+	var cancel := Button.new()
+	cancel.text = "Cancel"
+	cancel.add_theme_stylebox_override("normal", Stylesheet.button_normal())
+	cancel.add_theme_stylebox_override("hover", Stylesheet.button_hover())
+	cancel.add_theme_stylebox_override("pressed", Stylesheet.button_pressed())
+	cancel.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
+	cancel.add_theme_color_override("font_hover_color", Stylesheet.BUTTON_TEXT_HOVER)
+	cancel.add_theme_color_override("font_pressed_color", Stylesheet.BUTTON_TEXT_HOVER)
+	cancel.pressed.connect(_on_edit_cancelled)
+	var btns := HBoxContainer.new()
+	btns.alignment = BoxContainer.ALIGNMENT_END
+	btns.add_child(cancel)
+	vbox.add_child(title)
+	vbox.add_child(_rename_field)
+	vbox.add_child(btns)
+	_rename_popup.add_child(vbox)
+	# Закрытие окна любым способом (клик вне / потеря фокуса) = отмена
+	_rename_popup.popup_hide.connect(_on_edit_cancelled)
+	add_child(_rename_popup)
+
+func _start_inline_rename(item: TreeItem):
+	# is_instance_valid: дерево могло перестроиться, пока контекстное меню
+	# было открыто — обращение к freed TreeItem роняет приложение (segfault).
+	if item == null or not is_instance_valid(item) or _editing:
+		return
+	var itype := str(item.get_meta("type", ""))
+	if itype != "block" and itype != "script" and itype != "entity":
+		return
+	_build_rename_popup()
+	_rename_item = item
+	_editing = true
+	_rename_field.text = str(item.get_meta("raw_name", item.get_text(0)))
+	
+	# ПОЛОЖЕНИЕ ОКНА — ПО СТРОКЕ ДЕРЕВА.
+	#
+	# get_item_area_rect() в Godot 4 возвращает прямоугольник УЖЕ в
+	# координатах виджета, то есть с учётом прокрутки. Раньше отсюда
+	# дополнительно вычитался get_scroll(), и при прокрученном дереве
+	# окно уезжало от строки ровно на величину прокрутки.
+	var rect: Rect2 = get_item_area_rect(item)
+	var base := get_screen_position() + rect.position
+	# Окно под строкой; если снизу нет места — над строкой
+	var est_h := 92.0
+	var screen_h := float(DisplayServer.screen_get_size(DisplayServer.window_get_current_screen()).y)
+	var below := base.y + rect.size.y + est_h <= screen_h
+	var popup_pos := Vector2(base.x + 2, base.y + rect.size.y if below else base.y - est_h)
+	_rename_popup.popup(Rect2i(Vector2i(popup_pos), Vector2i.ZERO))
+	# Фокус откладываем: нативное окно попапа должно сначала показаться.
+	# Анимацию размера здесь НЕ применяем: внутри поле ввода, и изменение
+	# размера окна во время ввода сбивало бы расположение текста и курсора.
+	_rename_field.grab_focus.call_deferred()
+	_rename_field.select_all.call_deferred()
+
+func _on_edit_submitted(new_text: String):
+	if not _editing:
+		return
+	var item = _rename_item
+	var name := new_text.strip_edges()
+	_editing = false
+	_finish_edit()
+	if item == null or not is_instance_valid(item) or name == "":
+		return
+	match str(item.get_meta("type", "")):
+		"block":
+			block_rename_inline_requested.emit(str(item.get_meta("block_id", "")), name)
+		"script":
+			script_rename_inline_requested.emit(str(item.get_meta("script_id", "")), name)
+		"entity":
+			entity_rename_inline_requested.emit(str(item.get_meta("entity_id", "")), name)
+
+func _on_edit_cancelled():
+	if not _editing:
+		return
+	_editing = false
+	_finish_edit()
+
+func _on_edit_gui_input(event: InputEvent):
+	if event is InputEventKey and event.keycode == KEY_ESCAPE and event.pressed:
+		_editing = false
+		_finish_edit()
+		accept_event()
+
+func _finish_edit():
+	if _rename_popup:
+		_rename_popup.hide()
+	_rename_item = null
+
+# ------------------------------------------------------------ обработка ввода
+
+func _gui_input(event: InputEvent):
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
+		# Страховка от «залипшего» _updating после ошибки внутри _rebuild_tree:
+		# клик пользователя означает, что перестройка давно завершилась, и
+		# флаг должен быть сброшен (иначе все клики молча игнорируются).
+		if _updating:
+			print("⚠️ _updating was stuck — reset on click")
+			_updating = false
+		var clicked := get_item_at_position(get_local_mouse_position())
+		if clicked != null:
+			# Клик по стрелке сворачивания — отдаём Tree (он сам свернёт)
+			var r: Rect2 = get_item_area_rect(clicked)
+			r.position -= get_scroll()
+			if event.position.x < r.position.x + 18.0:
+				return
+			# Ctrl/Shift+клик — добавление/снятие в мультивыбор.
+			#
+			# _multi_selecting поднимаем на время изменения выбора: select()
+			# и deselect() испускают item_selected, и без флага обработчик
+			# отправлял одиночный выбор, сбрасывая мультивыбор к одному
+			# объекту. Флаг снимаем ДО отправки списка.
+			if event.ctrl_pressed or event.shift_pressed:
+				_multi_selecting = true
+				if clicked.is_selected(0):
+					clicked.deselect(0)
+				else:
+					clicked.select(0)
+				_multi_selecting = false
+				_emit_multi_selection()
+			else:
+				# Обычный клик.
+				# Элемент УЖЕ входит в мультивыбор — выбор не трогаем:
+				# это может быть начало перетаскивания НЕСКОЛЬКИХ объектов
+				# (сбросим к одному на отпускании, если не тащили).
+				if clicked.is_selected(0) and _count_selected() > 1:
+					_press_item = clicked
+					_press_was_multi = true
+				else:
+					_multi_selecting = true
+					deselect_all()
+					clicked.select(0)
+					_multi_selecting = false
+					_sync_and_emit(clicked)
+			# Tree не должен трогать выбор своими правилами
+			accept_event()
+			if event.double_click:
+				_on_item_activated()
+			return
+	# Отпускание ЛКМ после клика по элементу мультивыбора: если перетаскивания
+	# не было (релиза дождались мы, а не дроп-механизм) — сводим выбор к одному.
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and not event.pressed:
+		if _press_was_multi:
+			_press_was_multi = false
+			var pit := _press_item
+			_press_item = null
+			if pit != null and is_instance_valid(pit):
+				deselect_all()
+				pit.select(0)
+				_sync_and_emit(pit)
+			accept_event()
+			return
+	# ПРОКРУТКА КОЛЕСОМ В ДЕРЕВЕ ВКЛЮЧЕНА.
+	#
+	# Раньше здесь стоял accept_event(), который ГЛУШИЛ колесо: дерево не
+	# скроллилось вообще, и добраться до нижних строк было невозможно.
+	# Причина, по которой скролл когда-то отключили (колесо мешало
+	# перетаскиванию), не подтверждается: drag начинается по ЛКМ, а колесо
+	# во время него не используется. CameraController теперь не трогает
+	# камеру над панелями, поэтому событие спокойно доходит до Tree.
+	if event is InputEventMouseButton:
+		var w: int = event.button_index
+		if w == MOUSE_BUTTON_WHEEL_UP or w == MOUSE_BUTTON_WHEEL_DOWN:
+			# Отдаём событие стандартному скроллу Tree
+			return
+	# «Прокрутка удержанием ЛКМ»: движок скроллит Tree как тачскрин
+	# (drag_touching), когда в системе доступен тачскрин. Движение с зажатой
+	# ЛКМ не доходит до внутренней обработки — дерево не едет само.
+	if event is InputEventMouseMotion and (event.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0:
+		accept_event()
+		return
+	# Контекстное меню по ПКМ на элементе
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
+		var item = get_item_at_position(get_local_mouse_position())
+		if item == null:
+			return
+		_context_item = item
+		_context_item_type = str(item.get_meta("type", ""))
+		_context_parent_id = ""
+		if _context_item_type == "block":
+			_context_item_id = str(item.get_meta("block_id", ""))
+			_context_parent_id = _context_item_id
+		elif _context_item_type == "script":
+			_context_item_id = str(item.get_meta("script_id", ""))
+			_context_parent_id = str(item.get_meta("parent_block_id", ""))
+		elif _context_item_type == "entity":
+			_context_item_id = str(item.get_meta("entity_id", ""))
+			_context_parent_id = _context_item_id
+		else:
+			_context_item_id = ""
+		# Позиция в СКРИН-координатах: get_screen_position() учитывает положение
+		# окна, заголовок и HiDPI/масштаб, поэтому меню открывается точно под
+		# курсором, а не со смещением (DisplayServer.mouse_get_position() даёт
+		# глобальные экранные координаты, которые popup трактует иначе).
+		var popup_pos = get_screen_position() + get_local_mouse_position()
+		# Ungroup активен только для Model/Group; Group — для остальных
+		var ungroup_idx := context_menu.get_item_index(CTX_UNGROUP)
+		if ungroup_idx >= 0:
+			context_menu.set_item_disabled(ungroup_idx, _context_item_type != "entity")
+		var group_idx := context_menu.get_item_index(CTX_GROUP)
+		if group_idx >= 0:
+			context_menu.set_item_disabled(group_idx, _context_item_type == "entity")
+		context_menu.popup(Rect2i(Vector2i(popup_pos), Vector2i.ZERO))
+		# ПЛАВНОЕ ПОЯВЛЕНИЕ МЕНЮ (как палитра цвета, но чуть медленнее).
+		#
+		# PopupMenu — это Window, пункты рисует движок, поэтому прозрачность
+		# недоступна. Анимируем размер: меню раскрывается из 88% высоты.
+		#
+		# Вызываем ПОСЛЕ popup() и ОТЛОЖЕННО: сразу после popup() движок
+		# ещё не рассчитал фактический размер окна, и анимация стартовала
+		# бы от нулевого или неверного значения.
+		PopupFade.popup_menu_fade.call_deferred(context_menu)
+		accept_event()
+		return
+	
+	# F2 — ренейм-попап выделенного элемента
+	if event is InputEventKey and event.pressed and event.keycode == KEY_F2:
+		_start_inline_rename(get_selected())
+		accept_event()
+
+func _on_context_action(id: int):
+	# Дерево могло перестроиться, пока контекстное меню было открыто:
+	# freed TreeItem нельзя трогать (segfault) — сообщаем о краше.
+	if _context_item != null and not is_instance_valid(_context_item):
+		_context_item = null
+		return
+	# «Add Element» работает для любого элемента (блок/скрипт/корень/группа)
+	if id >= CTX_ADD_CUBE and id <= CTX_ADD_TORUS:
+		var idx = id - CTX_ADD_CUBE
+		if idx >= 0 and idx < ADD_SHAPES.size():
+			# ПКМ по Model/Group — блок создаётся ВНУТРИ неё (родитель)
+			var parent_id := ""
+			if _context_item_type == "entity":
+				parent_id = _context_item_id
+			block_add_requested.emit(ADD_SHAPES[idx], parent_id)
+		return
+	if id == CTX_ADD_SCRIPT:
+		# Script становится ребёнком элемента под курсором ("" = мировой)
+		script_new_requested.emit(_context_parent_id)
+		return
+	# Тип сущности: Model/Light + компоненты Sound/TextLabel/ClickDetector.
+	if id == CTX_ADD_MODEL or id == CTX_ADD_LIGHT or id == CTX_ADD_SOUND \
+			or id == CTX_ADD_TEXT or id == CTX_ADD_CLICK:
+		entity_add_requested.emit({
+			CTX_ADD_MODEL: "Model",
+			CTX_ADD_LIGHT: "Light",
+			CTX_ADD_SOUND: "Sound",
+			CTX_ADD_TEXT: "TextLabel",
+			CTX_ADD_CLICK: "ClickDetector"
+		}[id])
+		return
+	if id == CTX_GROUP:
+		# Группировка выделения создаёт MODEL (раньше — Group).
+		if _context_item_type != "entity":
+			group_selection_requested.emit()
+		return
+	if _context_item_type == "block":
+		_handle_block_action(id)
+	elif _context_item_type == "script":
+		_handle_script_action(id)
+	elif _context_item_type == "entity":
+		_handle_entity_action(id)
+	else:
+		if id == CTX_SCRIPT_NEW:
+			# ПКМ по корню/группе — мировой скрипт
+			script_new_requested.emit("")
+
+func _handle_block_action(id: int):
+	match id:
+		CTX_COPY:
+			block_copy_requested.emit(_context_item_id)
+		CTX_PASTE:
+			block_paste_requested.emit()
+		CTX_CUT:
+			block_cut_requested.emit(_context_item_id)
+		CTX_CP:
+			block_duplicate_requested.emit(_context_item_id, false)
+		CTX_CP_ORIG:
+			block_duplicate_requested.emit(_context_item_id, true)
+		CTX_RENAME:
+			# Инлайн-ренейм прямо в дереве (текстбокс вместо имени)
+			_start_inline_rename(_context_item)
+		CTX_REMOVE:
+			block_remove_requested.emit(_context_item_id)
+		CTX_COPY_PARAMS:
+			block_copy_params_requested.emit(_context_item_id)
+		CTX_SCRIPT_NEW:
+			# Новый скрипт-ребёнок блока (как в Roblox Studio)
+			script_new_requested.emit(_context_item_id)
+
+func _handle_script_action(id: int):
+	match id:
+		CTX_SCRIPT_NEW:
+			script_new_requested.emit(_context_parent_id)
+		CTX_RENAME:
+			# Инлайн-ренейм прямо в дереве
+			_start_inline_rename(_context_item)
+		CTX_REMOVE:
+			# Общий пункт «Remove» для скрипта
+			print("🗑️ Explorer: remove script id='", _context_item_id,
+					"' type='", _context_item_type,
+					"' parent='", _context_parent_id, "'")
+			script_delete_requested.emit(_context_item_id)
+		CTX_SCRIPT_RENAME:
+			_start_inline_rename(_context_item)
+		CTX_SCRIPT_DELETE:
+			print("🗑️ Explorer: delete script id='", _context_item_id,
+					"' parent='", _context_parent_id, "'")
+			script_delete_requested.emit(_context_item_id)
+
+func _handle_entity_action(id: int):
+	match id:
+		CTX_RENAME:
+			# Инлайн-ренейм прямо в дереве
+			_start_inline_rename(_context_item)
+		CTX_REMOVE:
+			entity_remove_requested.emit(_context_item_id)
+		CTX_CP, CTX_CP_ORIG:
+			# Копия модели: сама сущность + все её блоки/вложенные модели
+			entity_duplicate_requested.emit(_context_item_id)
+		CTX_UNGROUP:
+			# Разгруппировать: блоки/вложенные сущности — родителю, сама удаляется
+			entity_ungroup_requested.emit(_context_item_id)
+		CTX_SCRIPT_NEW:
+			# Новый скрипт-ребёнок сущности (как у блока)
+			script_new_requested.emit(_context_item_id)
+
+func select_block(block_id: String):
+	if _updating:
+		return
+	selected_id = block_id
+	selected_entity_id = ""
+	# Программный select() в SELECT_MULTI ДОБАВЛЯЕТ строку к выбору, не
+	# снимая старые — сначала очищаем, иначе копятся «синие» выделения.
+	deselect_all()
+	_select_item_by_id(get_root(), block_id, "block")
+
+func select_entity(entity_id: String):
+	if _updating:
+		return
+	selected_entity_id = entity_id
+	selected_id = ""
+	deselect_all()
+	_select_item_by_id(get_root(), entity_id, "entity")
+
+
+# Подсветить НЕСКОЛЬКО строк сразу (мультивыбор из 3D-вьюпорта).
+#
+# ids — id блоков; id сущности помечается префиксом "E:". Строки, которых
+# нет в дереве, пропускаются. Выбор ставим БЕЗ отправки одиночного сигнала:
+# иначе редактор сбросил бы мультивыбор к одному объекту.
+func select_ids(ids: Array):
+	if _updating:
+		return
+	_multi_selecting = true
+	deselect_all()
+	for raw in ids:
+		var sid := str(raw)
+		if sid.begins_with("E:"):
+			_select_item_by_id(get_root(), sid.substr(2), "entity")
+		else:
+			_select_item_by_id(get_root(), sid, "block")
+	# Флаг снимаем ОТЛОЖЕННО.
+	#
+	# Tree испускает item_selected не в момент select(), а позже — в конце
+	# кадра. Если снять флаг сразу, отложенный сигнал придёт уже без защиты
+	# и обработчик отправит одиночный выбор, сбросив мультивыбор к одному
+	# объекту (в логе это выглядело как block_selected после multi).
+	_clear_multi_flag.call_deferred()
+	# Основное выделение — первый элемент списка
+	if not ids.is_empty():
+		var first := str(ids[0])
+		if first.begins_with("E:"):
+			selected_entity_id = first.substr(2)
+			selected_id = ""
+		else:
+			selected_id = first
+			selected_entity_id = ""
+
+
+# Снимает флаг мультивыбора в конце кадра — после отложенных сигналов Tree.
+func _clear_multi_flag() -> void:
+	_multi_selecting = false
+
+func _select_item_by_id(item: TreeItem, target_id: String, kind: String) -> bool:
+	if item == null:
+		return false
+	if item.get_meta("type", "") == kind and item.get_meta("entity_id" if kind == "entity" else "block_id", "") == target_id:
+		item.select(0)
+		return true
+	for child in item.get_children():
+		if _select_item_by_id(child, target_id, kind):
+			return true
+	return false
+
+# ------------------------------------------------------- перетаскивание (DnD)
+
+# Перетащить элементы на другой: ids элементов (блоки; "E:" + id = сущность)
+func _get_drag_data(at_position: Vector2):
+	var item = get_item_at_position(at_position)
+	if item == null:
+		return null
+	var ids: Array = []
+	var sel := _get_selected_items()
+	if sel.size() > 1 and sel.has(item):
+		for it in sel:
+			var t := str(it.get_meta("type", ""))
+			if t == "block":
+				ids.append(str(it.get_meta("block_id", "")))
+			elif t == "entity":
+				ids.append("E:" + str(it.get_meta("entity_id", "")))
+	else:
+		var t := str(item.get_meta("type", ""))
+		if t == "block":
+			ids.append(str(item.get_meta("block_id", "")))
+		elif t == "entity":
+			ids.append("E:" + str(item.get_meta("entity_id", "")))
+	if ids.is_empty():
+		return null
+	var preview := Label.new()
+	preview.text = str(ids.size()) + " object(s)"
+	preview.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
+	set_drag_preview(preview)
+	return {"type": "explorer_reparent", "ids": ids}
+
+# Все выделенные элементы дерева (у Tree нет get_selected_items; обход через
+# get_next_selected(null) -> ... по кольцу выбора).
+func _get_selected_items() -> Array:
+	var out: Array = []
+	var it := get_next_selected(null)
+	while it != null:
+		out.append(it)
+		it = get_next_selected(it)
+	return out
+
+
+func _can_drop_data(at_position: Vector2, data) -> bool:
+	return data is Dictionary and data.get("type", "") == "explorer_reparent"
+
+func _drop_data(at_position: Vector2, data):
+	if not (data is Dictionary) or data.get("type", "") != "explorer_reparent":
+		return
+	var ids: Array = data.get("ids", [])
+	var target = get_item_at_position(at_position)
+	var parent_id := ""
+	if target != null:
+		var t := str(target.get_meta("type", ""))
+		if t == "entity":
+			parent_id = str(target.get_meta("entity_id", ""))
+		elif t == "block":
+			# Блок может быть родителем: дроп на блок делает его родителем
+			# (блок-в-блоке, как парт под партом в Roblox).
+			parent_id = str(target.get_meta("block_id", ""))
+	# Дроп на скрипт/корень = в мир ("").
+	reparent_requested.emit(ids, parent_id)
+
+
+func set_search_query(q: String) -> void:
+	search_query = q.strip_edges().to_lower()
+	_apply_search_filter()
+
+func _apply_search_filter() -> void:
+	var r := get_root()
+	if r == null:
+		return
+	if search_query == "":
+		_set_item_tree_visible(r, true)
+		return
+	_filter_tree_item(r, search_query)
+
+func _set_item_tree_visible(it: TreeItem, vis: bool) -> void:
+	if it == null:
+		return
+	it.visible = vis
+	var ch := it.get_first_child()
+	while ch != null:
+		_set_item_tree_visible(ch, vis)
+		ch = ch.get_next()
+
+func _filter_tree_item(it: TreeItem, q: String) -> bool:
+	if it == null:
+		return false
+	var self_match := it.get_text(0).to_lower().contains(q)
+	var any_child_matched := false
+	var ch := it.get_first_child()
+	while ch != null:
+		if _filter_tree_item(ch, q):
+			any_child_matched = true
+		ch = ch.get_next()
+	# Корень World/Lighting показываем если внутри есть совпадения
+	var it_type := str(it.get_meta("type", ""))
+	if it_type == "root" or it_type == "lighting":
+		it.visible = (q == "" or any_child_matched)
+		if any_child_matched:
+			it.collapsed = false
+		return any_child_matched or (q == "")
+	var vis := self_match or any_child_matched
+	it.visible = vis
+	if any_child_matched:
+		it.collapsed = false
+	return vis

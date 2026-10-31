@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   width="16"
+   height="16"
+   viewBox="0 0 16 16"
+   version="1.1"
+   id="svg3"
+   sodipodi:docname="ungroup.svg"
+   inkscape:version="1.4.4 (dcaf3e7, 2026-05-05)"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview
+     id="namedview3"
+     pagecolor="#505050"
+     bordercolor="#ffffff"
+     borderopacity="1"
+     inkscape:showpageshadow="0"
+     inkscape:pageopacity="0"
+     inkscape:pagecheckerboard="1"
+     inkscape:deskcolor="#505050"
+     inkscape:zoom="37.90625"
+     inkscape:cx="0.42209398"
+     inkscape:cy="12.517725"
+     inkscape:window-width="2560"
+     inkscape:window-height="1494"
+     inkscape:window-x="-11"
+     inkscape:window-y="-11"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="svg3" />
+  <defs
+     id="defs2">
+    <linearGradient
+       id="g"
+       x1="0"
+       y1="0"
+       x2="0"
+       y2="1">
+      <stop
+         offset="0"
+         stop-color="#ffd9a8"
+         id="stop1" />
+      <stop
+         offset="1"
+         stop-color="#e06828"
+         id="stop2" />
+    </linearGradient>
+    <linearGradient
+       id="g-2"
+       x1="1.3500002"
+       y1="1.3500002"
+       x2="14.65"
+       y2="14.65"
+       gradientUnits="userSpaceOnUse"
+       gradientTransform="matrix(0.50411889,0,0,0.50411889,8.3243845,0.43485572)">
+      <stop
+         offset="0"
+         stop-color="#ffc0c0"
+         id="stop1-7" />
+      <stop
+         offset="1"
+         stop-color="#d02020"
+         id="stop2-6" />
+    </linearGradient>
+  </defs>
+  <path
+     d="M1 4 c0-1 1-2 2-2 h3 l2 2 h5 c1 0 2 1 2 2 v7 c0 1-1 2-2 2 h-10 c-1 0-2-1-2-2 Z"
+     fill="url(#g)"
+     stroke="#7a3a10"
+     stroke-width="0.9"
+     id="path2" />
+  <circle
+     cx="12.357337"
+     cy="4.4678068"
+     r="3.1255372"
+     fill="url(#g)"
+     stroke="#7a1010"
+     stroke-width="0.453707"
+     id="circle2"
+     style="fill:url(#g-2)" />
+  <path
+     d="m 11.046628,3.1570978 2.621418,2.6214183 m 0,-2.6214183 -2.621418,2.6214183"
+     stroke="#ffffff"
+     stroke-width="0.957826"
+     stroke-linecap="round"
+     id="path2-1"
+     style="stroke-linecap:square" />
+</svg>

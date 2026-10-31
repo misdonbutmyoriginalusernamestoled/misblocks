@@ -1,0 +1,88 @@
+{
+	"meta": {
+		"name": "Default World",
+		"version": 1
+	},
+	"blocks": [
+		{
+			"Id": "platform",
+			"Name": "Platform",
+			"Type": "Cube",
+			"Color": "#8A8F98",
+			"Transparency": 0.0,
+			"X": 0.0,
+			"Y": 0.5,
+			"Z": 0.0,
+			"SizeX": 12.0,
+			"SizeY": 1.0,
+			"SizeZ": 12.0,
+			"RotX": 0.0,
+			"RotY": 0.0,
+			"RotZ": 0.0
+		},
+		{
+			"Id": "corner_r",
+			"Name": "Marker",
+			"Type": "Cube",
+			"Color": "#E05D3F",
+			"Transparency": 0.0,
+			"X": 5.0,
+			"Y": 1.5,
+			"Z": 5.0,
+			"SizeX": 1.0,
+			"SizeY": 1.0,
+			"SizeZ": 1.0,
+			"RotX": 0.0,
+			"RotY": 0.0,
+			"RotZ": 0.0
+		},
+		{
+			"Id": "corner_g",
+			"Name": "Marker",
+			"Type": "Cube",
+			"Color": "#4FC08D",
+			"Transparency": 0.0,
+			"X": -5.0,
+			"Y": 1.5,
+			"Z": 5.0,
+			"SizeX": 1.0,
+			"SizeY": 1.0,
+			"SizeZ": 1.0,
+			"RotX": 0.0,
+			"RotY": 0.0,
+			"RotZ": 0.0
+		},
+		{
+			"Id": "corner_b",
+			"Name": "Marker",
+			"Type": "Cube",
+			"Color": "#4A90D9",
+			"Transparency": 0.0,
+			"X": 5.0,
+			"Y": 1.5,
+			"Z": -5.0,
+			"SizeX": 1.0,
+			"SizeY": 1.0,
+			"SizeZ": 1.0,
+			"RotX": 0.0,
+			"RotY": 0.0,
+			"RotZ": 0.0
+		},
+		{
+			"Id": "corner_y",
+			"Name": "Marker",
+			"Type": "Cube",
+			"Color": "#F2C94C",
+			"Transparency": 0.0,
+			"X": -5.0,
+			"Y": 1.5,
+			"Z": -5.0,
+			"SizeX": 1.0,
+			"SizeY": 1.0,
+			"SizeZ": 1.0,
+			"RotX": 0.0,
+			"RotY": 0.0,
+			"RotZ": 0.0
+		}
+	]
+}

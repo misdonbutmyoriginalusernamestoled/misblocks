@@ -1,0 +1,50 @@
+[
+  {
+    "Id": "25924ccb-3fb5-465d-a517-6a70a7bf597a",
+    "Type": "Brick",
+    "X": 0,
+    "Y": 0,
+    "Z": 0,
+    "SizeX": 1,
+    "SizeY": 1,
+    "SizeZ": 1,
+    "Color": "#FFFFFF",
+    "Transparency": 0,
+    "RotX": 0,
+    "RotY": 0,
+    "RotZ": 0,
+    "Name": "Brick"
+  },
+  {
+    "Id": "1d25066b-a0c1-4ab2-9688-fdc8ad54747d",
+    "Type": "Brick",
+    "X": 5,
+    "Y": 0,
+    "Z": 0,
+    "SizeX": 1,
+    "SizeY": 1,
+    "SizeZ": 1,
+    "Color": "#8000FF",
+    "Transparency": 0,
+    "RotX": 0,
+    "RotY": 0,
+    "RotZ": 0,
+    "Name": "Brick"
+  },
+  {
+    "Id": "d75d4002-844d-4bd2-8228-9473083bd766",
+    "Type": "Brick",
+    "X": 999,
+    "Y": 0,
+    "Z": 0,
+    "SizeX": 1,
+    "SizeY": 1,
+    "SizeZ": 1,
+    "Color": "#FFFFFF",
+    "Transparency": 0,
+    "RotX": 0,
+    "RotY": 0,
+    "RotZ": 0,
+    "Name": "Brick"
+  }
+]

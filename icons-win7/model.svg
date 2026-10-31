@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   width="16"
+   height="16"
+   viewBox="0 0 16 16"
+   version="1.1"
+   id="svg13"
+   sodipodi:docname="model.svg"
+   inkscape:version="1.4.4 (dcaf3e7, 2026-05-05)"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview
+     id="namedview13"
+     pagecolor="#505050"
+     bordercolor="#ffffff"
+     borderopacity="1"
+     inkscape:showpageshadow="0"
+     inkscape:pageopacity="0"
+     inkscape:pagecheckerboard="1"
+     inkscape:deskcolor="#505050"
+     inkscape:zoom="64"
+     inkscape:cx="7.4609375"
+     inkscape:cy="10.476562"
+     inkscape:window-width="2560"
+     inkscape:window-height="1494"
+     inkscape:window-x="-11"
+     inkscape:window-y="-11"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="svg13" />
+  <defs
+     id="defs6">
+    <linearGradient
+       id="cGreen"
+       x1="0.47499996"
+       y1="6.4750001"
+       x2="0.47499996"
+       y2="13.525"
+       gradientUnits="userSpaceOnUse"
+       gradientTransform="translate(0,2.0455745)">
+      <stop
+         offset="0"
+         stop-color="#7ee87e"
+         id="stop1" />
+      <stop
+         offset="1"
+         stop-color="#1e7a1e"
+         id="stop2" />
+    </linearGradient>
+    <linearGradient
+       id="cBlue"
+       x1="8.4749996"
+       y1="6.4750001"
+       x2="8.4749996"
+       y2="13.525"
+       gradientUnits="userSpaceOnUse"
+       gradientTransform="translate(0,2.0455745)">
+      <stop
+         offset="0"
+         stop-color="#7ab0ff"
+         id="stop3" />
+      <stop
+         offset="1"
+         stop-color="#1a4a9a"
+         id="stop4" />
+    </linearGradient>
+    <linearGradient
+       id="cPurple"
+       x1="4.4750001"
+       y1="0.77500004"
+       x2="4.4750001"
+       y2="7.8249999"
+       gradientUnits="userSpaceOnUse"
+       gradientTransform="translate(0,0.41039009)">
+      <stop
+         offset="0"
+         stop-color="#c88af0"
+         id="stop5" />
+      <stop
+         offset="1"
+         stop-color="#5e1e8c"
+         id="stop6" />
+    </linearGradient>
+  </defs>
+  <!-- нижний левый кубик: зелёный -->
+  <rect
+     x="0.89999998"
+     y="8.9455748"
+     width="6.1999998"
+     height="6.1999998"
+     fill="url(#cGreen)"
+     stroke="#14421a"
+     stroke-width="0.85"
+     id="rect6"
+     style="fill:url(#cGreen)" />
+  <!-- нижний правый кубик: синий -->
+  <rect
+     x="8.8999996"
+     y="8.9455748"
+     width="6.1999998"
+     height="6.1999998"
+     fill="url(#cBlue)"
+     stroke="#12305e"
+     stroke-width="0.85"
+     id="rect8"
+     style="fill:url(#cBlue)" />
+  <!-- верхний кубик по центру: фиолетовый -->
+  <rect
+     x="4.9000001"
+     y="1.6103902"
+     width="6.1999998"
+     height="6.1999998"
+     fill="url(#cPurple)"
+     stroke="#3d1461"
+     stroke-width="0.85"
+     id="rect10"
+     style="fill:url(#cPurple)" />
+  <!-- тонкие тёмные швы между кубиками (стыки сборки), без скруглений -->
+</svg>

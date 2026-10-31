@@ -1,0 +1,14 @@
+[gd_scene format=3 uid="uid://cabhe3j5m3gg0"]
+
+[sub_resource type="BoxMesh" id="BoxMesh_xrivr"]
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_13qdw"]
+transparency = 1
+cull_mode = 2
+albedo_color = Color(0, 0, 0.003921569, 1)
+
+[node name="Outline" type="Node3D" unique_id=1282734857]
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="." unique_id=1919443838]
+mesh = SubResource("BoxMesh_xrivr")
+surface_material_override/0 = SubResource("StandardMaterial3D_13qdw")

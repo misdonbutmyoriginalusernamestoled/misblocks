@@ -1,0 +1,10 @@
+# Custom verification commands
+# LocalForge will auto-detect common tooling, but you can add extra commands here.
+
+# commands:
+#   - name: custom_lint
+#     cmd: "your-linter ."
+#     timeout: 60
+#   - name: custom_test
+#     cmd: "your-test-runner"
+#     timeout: 300

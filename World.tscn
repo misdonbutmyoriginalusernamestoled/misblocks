@@ -1,0 +1,14 @@
+[gd_scene format=3 uid="uid://cx44y2bxyigxx"]
+
+[ext_resource type="Script" uid="uid://swacs8kpnyeo" path="res://Connector.gd" id="1_noarx"]
+[ext_resource type="PackedScene" uid="uid://121qesgfpl05" path="res://ui.tscn" id="2_noarx"]
+
+[node name="Node3D" type="Node3D" unique_id=1489158908]
+script = ExtResource("1_noarx")
+
+[node name="Ui" parent="." unique_id=1355236790 instance=ExtResource("2_noarx")]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=413898061]
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="." unique_id=2100436410]
+transform = Transform3D(2.1937761, 0, 0, 0, 2.2163687, 0, 0, 0, 2.1828518, 0, 0, 0)
