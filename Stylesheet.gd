@@ -2,49 +2,127 @@ extends Object
 class_name Stylesheet
 
 # ==================== ОСНОВНЫЕ ЦВЕТА ====================
-const PANEL_BG = Color(0.08, 0.08, 0.08)
-const PANEL_BORDER = Color(0.15, 0.15, 0.15)
+static var PANEL_BG = Color(0.08, 0.08, 0.08)
+static var PANEL_BORDER = Color(0.15, 0.15, 0.15)
 
 # Цвета для кнопок (строгий стиль)
-const BUTTON_BG = Color(0.12, 0.12, 0.12)
-const BUTTON_BG_HOVER = Color(0.25, 0.25, 0.25)
-const BUTTON_BG_PRESSED = Color(0.18, 0.18, 0.18)
-const BUTTON_BORDER = Color(0.2, 0.2, 0.2)
-const BUTTON_BORDER_HOVER = Color(0.35, 0.35, 0.35)
-const BUTTON_TEXT = Color(0.85, 0.85, 0.85)
-const BUTTON_TEXT_HOVER = Color(1.0, 1.0, 1.0)
+static var BUTTON_BG = Color(0.12, 0.12, 0.12)
+static var BUTTON_BG_HOVER = Color(0.25, 0.25, 0.25)
+static var BUTTON_BG_PRESSED = Color(0.18, 0.18, 0.18)
+static var BUTTON_BORDER = Color(0.2, 0.2, 0.2)
+static var BUTTON_BORDER_HOVER = Color(0.35, 0.35, 0.35)
+static var BUTTON_TEXT = Color(0.85, 0.85, 0.85)
+static var BUTTON_TEXT_HOVER = Color(1.0, 1.0, 1.0)
 
 # Цвета для выпадающих меню
-const POPUP_BG = Color(0.1, 0.1, 0.1)
-const POPUP_BORDER = Color(0.15, 0.15, 0.15)
-const POPUP_ITEM_HOVER = Color(0.2, 0.2, 0.2)
-const POPUP_ITEM_PRESSED = Color(0.15, 0.15, 0.15)
-const POPUP_TEXT = Color(0.85, 0.85, 0.85)
-const POPUP_TEXT_HOVER = Color(1.0, 1.0, 1.0)
-const POPUP_SEPARATOR = Color(0.15, 0.15, 0.15)
+static var POPUP_BG = Color(0.1, 0.1, 0.1)
+static var POPUP_BORDER = Color(0.15, 0.15, 0.15)
+static var POPUP_ITEM_HOVER = Color(0.2, 0.2, 0.2)
+static var POPUP_ITEM_PRESSED = Color(0.15, 0.15, 0.15)
+static var POPUP_TEXT = Color(0.85, 0.85, 0.85)
+static var POPUP_TEXT_HOVER = Color(1.0, 1.0, 1.0)
+static var POPUP_SEPARATOR = Color(0.15, 0.15, 0.15)
 # Рамка встроенных всплывающих панелей — чуть светлее обычной, чтобы
 # граница читалась на тёмном 3D-виде под ней
-const POPUP_BORDER_STRONG = Color(0.32, 0.32, 0.34)
+static var POPUP_BORDER_STRONG = Color(0.32, 0.32, 0.34)
 
 # Цвета для Tree
-const TREE_BG = Color(0.08, 0.08, 0.08)
-const TREE_HOVER = Color(0.15, 0.15, 0.15)
-const TREE_SELECTED = Color(0.2, 0.2, 0.25)
-const TREE_TEXT = Color(0.85, 0.85, 0.85)
+static var TREE_BG = Color(0.08, 0.08, 0.08)
+static var TREE_HOVER = Color(0.15, 0.15, 0.15)
+static var TREE_SELECTED = Color(0.2, 0.2, 0.25)
+static var TREE_TEXT = Color(0.85, 0.85, 0.85)
+
+# Тема редактора
+static var current_theme := "dark"
+static var THEMES := {
+	"dark": {
+		"name": "Dark",
+		"panel_bg": Color(0.08, 0.08, 0.08), "panel_border": Color(0.15, 0.15, 0.15),
+		"button_bg": Color(0.12, 0.12, 0.12), "button_hover": Color(0.25, 0.25, 0.25), "button_pressed": Color(0.18, 0.18, 0.18),
+		"button_border": Color(0.2, 0.2, 0.2), "button_border_hover": Color(0.35, 0.35, 0.35),
+		"text": Color(0.85, 0.85, 0.85), "text_hover": Color(1, 1, 1),
+		"popup_bg": Color(0.1, 0.1, 0.1), "popup_border": Color(0.15, 0.15, 0.15), "popup_border_strong": Color(0.32, 0.32, 0.34),
+		"popup_hover": Color(0.2, 0.2, 0.2), "popup_pressed": Color(0.15, 0.15, 0.15), "popup_sep": Color(0.15, 0.15, 0.15),
+		"tree_bg": Color(0.08, 0.08, 0.08), "tree_hover": Color(0.15, 0.15, 0.15), "tree_selected": Color(0.2, 0.2, 0.25),
+	},
+	"mint": {
+		"name": "Mint",
+		"panel_bg": Color(0.06, 0.10, 0.09), "panel_border": Color(0.12, 0.22, 0.18),
+		"button_bg": Color(0.10, 0.16, 0.14), "button_hover": Color(0.16, 0.30, 0.24), "button_pressed": Color(0.13, 0.23, 0.19),
+		"button_border": Color(0.16, 0.30, 0.24), "button_border_hover": Color(0.30, 0.55, 0.42),
+		"text": Color(0.84, 0.93, 0.88), "text_hover": Color(0.95, 1.0, 0.97),
+		"popup_bg": Color(0.08, 0.13, 0.11), "popup_border": Color(0.14, 0.24, 0.20), "popup_border_strong": Color(0.28, 0.50, 0.40),
+		"popup_hover": Color(0.14, 0.26, 0.21), "popup_pressed": Color(0.11, 0.20, 0.16), "popup_sep": Color(0.14, 0.24, 0.20),
+		"tree_bg": Color(0.06, 0.10, 0.09), "tree_hover": Color(0.12, 0.22, 0.18), "tree_selected": Color(0.14, 0.32, 0.25),
+	},
+	"ice": {
+		"name": "Ice",
+		"panel_bg": Color(0.06, 0.09, 0.12), "panel_border": Color(0.14, 0.20, 0.28),
+		"button_bg": Color(0.10, 0.14, 0.20), "button_hover": Color(0.18, 0.28, 0.40), "button_pressed": Color(0.14, 0.21, 0.30),
+		"button_border": Color(0.18, 0.28, 0.38), "button_border_hover": Color(0.35, 0.55, 0.78),
+		"text": Color(0.84, 0.90, 0.96), "text_hover": Color(0.96, 0.98, 1.0),
+		"popup_bg": Color(0.08, 0.12, 0.17), "popup_border": Color(0.16, 0.23, 0.32), "popup_border_strong": Color(0.32, 0.52, 0.72),
+		"popup_hover": Color(0.16, 0.25, 0.36), "popup_pressed": Color(0.12, 0.19, 0.27), "popup_sep": Color(0.16, 0.23, 0.32),
+		"tree_bg": Color(0.06, 0.09, 0.12), "tree_hover": Color(0.12, 0.20, 0.30), "tree_selected": Color(0.16, 0.30, 0.46),
+	},
+	"forest": {
+		"name": "Forest",
+		"panel_bg": Color(0.07, 0.09, 0.06), "panel_border": Color(0.16, 0.22, 0.13),
+		"button_bg": Color(0.11, 0.15, 0.10), "button_hover": Color(0.20, 0.30, 0.16), "button_pressed": Color(0.15, 0.22, 0.12),
+		"button_border": Color(0.20, 0.28, 0.16), "button_border_hover": Color(0.40, 0.58, 0.28),
+		"text": Color(0.88, 0.92, 0.84), "text_hover": Color(0.98, 1.0, 0.95),
+		"popup_bg": Color(0.09, 0.12, 0.08), "popup_border": Color(0.18, 0.24, 0.14), "popup_border_strong": Color(0.38, 0.54, 0.28),
+		"popup_hover": Color(0.18, 0.26, 0.14), "popup_pressed": Color(0.13, 0.19, 0.10), "popup_sep": Color(0.18, 0.24, 0.14),
+		"tree_bg": Color(0.07, 0.09, 0.06), "tree_hover": Color(0.14, 0.20, 0.11), "tree_selected": Color(0.20, 0.34, 0.16),
+	},
+	"chocolate": {
+		"name": "Chocolate",
+		"panel_bg": Color(0.11, 0.08, 0.06), "panel_border": Color(0.24, 0.17, 0.13),
+		"button_bg": Color(0.17, 0.12, 0.09), "button_hover": Color(0.32, 0.22, 0.16), "button_pressed": Color(0.24, 0.17, 0.12),
+		"button_border": Color(0.30, 0.21, 0.15), "button_border_hover": Color(0.58, 0.40, 0.28),
+		"text": Color(0.93, 0.88, 0.83), "text_hover": Color(1.0, 0.97, 0.94),
+		"popup_bg": Color(0.14, 0.10, 0.08), "popup_border": Color(0.26, 0.19, 0.14), "popup_border_strong": Color(0.55, 0.38, 0.26),
+		"popup_hover": Color(0.28, 0.20, 0.14), "popup_pressed": Color(0.21, 0.15, 0.11), "popup_sep": Color(0.26, 0.19, 0.14),
+		"tree_bg": Color(0.11, 0.08, 0.06), "tree_hover": Color(0.22, 0.16, 0.12), "tree_selected": Color(0.36, 0.24, 0.17),
+	},
+}
+
+static func apply_theme(name: String) -> void:
+	var key := name if THEMES.has(name) else "dark"
+	if name == "light":
+		key = "dark"
+	current_theme = key
+	var t: Dictionary = THEMES[key]
+	PANEL_BG = t.panel_bg; PANEL_BORDER = t.panel_border
+	BUTTON_BG = t.button_bg; BUTTON_BG_HOVER = t.button_hover; BUTTON_BG_PRESSED = t.button_pressed
+	BUTTON_BORDER = t.button_border; BUTTON_BORDER_HOVER = t.button_border_hover
+	BUTTON_TEXT = t.text; BUTTON_TEXT_HOVER = t.text_hover
+	POPUP_BG = t.popup_bg; POPUP_BORDER = t.popup_border; POPUP_BORDER_STRONG = t.popup_border_strong
+	POPUP_ITEM_HOVER = t.popup_hover; POPUP_ITEM_PRESSED = t.popup_pressed; POPUP_SEPARATOR = t.popup_sep
+	POPUP_TEXT = t.text; POPUP_TEXT_HOVER = t.text_hover
+	TREE_BG = t.tree_bg; TREE_HOVER = t.tree_hover; TREE_SELECTED = t.tree_selected; TREE_TEXT = t.text
+	# sync compat aliases
+	LABEL_COLOR = BUTTON_TEXT; PANEL_BG_COLOR = PANEL_BG; PANEL_BORDER_COLOR = PANEL_BORDER
+	POPUP_BG_COLOR = POPUP_BG; POPUP_BORDER_COLOR = POPUP_BORDER; POPUP_HOVER_COLOR = POPUP_ITEM_HOVER
+	POPUP_TEXT_COLOR = POPUP_TEXT; TREE_BG_COLOR = TREE_BG; TREE_HOVER_COLOR = TREE_HOVER
+	TREE_SELECTED_COLOR = TREE_SELECTED; TREE_TEXT_COLOR = TREE_TEXT
+
+static func get_theme_names() -> Array:
+	return ["dark", "mint", "ice", "forest", "chocolate"]
 
 # Для совместимости
-const LABEL_COLOR = BUTTON_TEXT
-const PANEL_BG_COLOR = PANEL_BG
-const PANEL_BORDER_COLOR = PANEL_BORDER
+static var LABEL_COLOR = BUTTON_TEXT
+static var PANEL_BG_COLOR = PANEL_BG
+static var PANEL_BORDER_COLOR = PANEL_BORDER
 const PANEL_BORDER_WIDTH = 1
-const POPUP_BG_COLOR = POPUP_BG
-const POPUP_BORDER_COLOR = POPUP_BORDER
-const POPUP_HOVER_COLOR = POPUP_ITEM_HOVER
-const POPUP_TEXT_COLOR = POPUP_TEXT
-const TREE_BG_COLOR = TREE_BG
-const TREE_HOVER_COLOR = TREE_HOVER
-const TREE_SELECTED_COLOR = TREE_SELECTED
-const TREE_TEXT_COLOR = TREE_TEXT
+static var POPUP_BG_COLOR = POPUP_BG
+static var POPUP_BORDER_COLOR = POPUP_BORDER
+static var POPUP_HOVER_COLOR = POPUP_ITEM_HOVER
+static var POPUP_TEXT_COLOR = POPUP_TEXT
+static var TREE_BG_COLOR = TREE_BG
+static var TREE_HOVER_COLOR = TREE_HOVER
+static var TREE_SELECTED_COLOR = TREE_SELECTED
+static var TREE_TEXT_COLOR = TREE_TEXT
 
 # ==================== СТИЛИ ПАНЕЛЕЙ ====================
 static func panel_style() -> StyleBoxFlat:

@@ -67,7 +67,6 @@ func _build_ui():
 
 	menu_btn = MenuButton.new()
 	menu_btn.text = "☰"
-	menu_btn.tooltip_text = "Script menu: Save / Run / Delete"
 	menu_btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	menu_btn.add_theme_stylebox_override("normal", Stylesheet.button_normal())
 	menu_btn.add_theme_stylebox_override("hover", Stylesheet.button_hover())
@@ -132,19 +131,17 @@ func _build_ui():
 	code_edit.add_theme_font_size_override("font_size", 14)
 	code_edit.add_theme_constant_override("line_spacing", 4)
 	code_edit.editable = false
+	code_edit.mouse_filter = Control.MOUSE_FILTER_STOP
+	code_edit.focus_mode = Control.FOCUS_ALL
 	# Каждое изменение кода: синхронизация в GameMain (Ctrl+S пишет актуальный
 	# Source) + live-валидация синтаксиса с подсветкой ошибки внизу.
 	code_edit.text_changed.connect(_on_text_changed)
-	code_edit.add_theme_color_override("background_color", Color(0.07, 0.07, 0.09))
-	code_edit.add_theme_color_override("font_color", Color(0.85, 0.87, 0.9))
-	code_edit.add_theme_color_override("caret_color", Color(1, 1, 1))
-	code_edit.add_theme_color_override("selection_color", Color(0.2, 0.35, 0.6, 0.6))
+	_apply_code_theme()
 	# Видимые номера строк. В Godot 4.7 их включает set_draw_line_numbers()
 	# (константы line_number_column в теме нет — ранее номера не рисовались).
 	code_edit.set_draw_line_numbers(true)
 	code_edit.set_line_numbers_zero_padded(true)
 	code_edit.set_line_numbers_min_digits(2)
-	code_edit.add_theme_color_override("line_number_color", Color(0.45, 0.48, 0.55))
 	# Автодополнение — своё меню; клавиши перехватываем в _input()
 	code_edit.focus_exited.connect(_close_completion)
 	vbox.add_child(code_edit)
@@ -193,25 +190,40 @@ func _build_ui():
 	err_margin.add_child(error_label)
 	vbox.add_child(error_panel)
 
+func _apply_code_theme() -> void:
+	var dark := true
+	var bg := Color(0.07, 0.07, 0.09) if dark else Color(0.98, 0.98, 0.99)
+	var fg := Color(0.85, 0.87, 0.9) if dark else Color(0.12, 0.14, 0.18)
+	var caret := Color(1, 1, 1) if dark else Color(0.05, 0.05, 0.08)
+	var sel := Color(0.2, 0.35, 0.6, 0.6) if dark else Color(0.45, 0.62, 0.85, 0.35)
+	var line_col := Color(0.45, 0.48, 0.55) if dark else Color(0.45, 0.5, 0.58)
+	code_edit.add_theme_color_override("background_color", bg)
+	code_edit.add_theme_color_override("font_color", fg)
+	code_edit.add_theme_color_override("caret_color", caret)
+	code_edit.add_theme_color_override("selection_color", sel)
+	code_edit.add_theme_color_override("line_number_color", line_col)
+	code_edit.syntax_highlighter = _make_highlighter()
+
 func _make_highlighter():
+	var dark := true
 	# Подсветка MisLua. В Godot 4.7 CodeHighlighter использует set_* цвета для
 	# целых категорий токенов (иначе функции/числа/символы рисуются чёрным).
 	var hl := CodeHighlighter.new()
-	hl.add_color_region("--", "", Color(0.42, 0.5, 0.42))
-	hl.add_color_region("\"", "\"", Color(0.9, 0.72, 0.45))
-	hl.add_color_region("'", "'", Color(0.9, 0.72, 0.45))
+	hl.add_color_region("--", "", Color(0.42, 0.5, 0.42) if dark else Color(0.35, 0.55, 0.35))
+	hl.add_color_region("\"", "\"", Color(0.9, 0.72, 0.45) if dark else Color(0.65, 0.38, 0.12))
+	hl.add_color_region("'", "'", Color(0.9, 0.72, 0.45) if dark else Color(0.65, 0.38, 0.12))
 	for kw in ["local", "function", "end", "if", "then", "elseif", "else",
 			"while", "do", "for", "in", "return", "break",
 			"nil", "true", "false", "and", "or", "not"]:
-		hl.add_keyword_color(kw, Color(0.62, 0.78, 1.0))
+		hl.add_keyword_color(kw, Color(0.62, 0.78, 1.0) if dark else Color(0.12, 0.32, 0.72))
 	for kw in ["wait"]:
-		hl.add_keyword_color(kw, Color(1.0, 0.62, 0.5))
-	hl.add_member_keyword_color("output", Color(0.75, 0.85, 1.0))
-	hl.add_member_keyword_color("apperance", Color(0.75, 0.85, 1.0))
-	hl.set_function_color(Color(0.85, 0.62, 1.0))
-	hl.set_number_color(Color(0.62, 1.0, 0.72))
-	hl.set_symbol_color(Color(0.7, 0.75, 0.85))
-	hl.set_member_variable_color(Color(0.75, 0.85, 1.0))
+		hl.add_keyword_color(kw, Color(1.0, 0.62, 0.5) if dark else Color(0.72, 0.32, 0.08))
+	hl.add_member_keyword_color("output", Color(0.75, 0.85, 1.0) if dark else Color(0.08, 0.35, 0.55))
+	hl.add_member_keyword_color("apperance", Color(0.75, 0.85, 1.0) if dark else Color(0.08, 0.35, 0.55))
+	hl.set_function_color(Color(0.85, 0.62, 1.0) if dark else Color(0.45, 0.20, 0.68))
+	hl.set_number_color(Color(0.62, 1.0, 0.72) if dark else Color(0.05, 0.45, 0.25))
+	hl.set_symbol_color(Color(0.7, 0.75, 0.85) if dark else Color(0.25, 0.28, 0.35))
+	hl.set_member_variable_color(Color(0.75, 0.85, 1.0) if dark else Color(0.08, 0.35, 0.55))
 	return hl
 
 func _mono_font() -> Font:
@@ -254,6 +266,10 @@ func clear():
 	code_edit.text = ""
 	_update_ui()
 	_clear_error()
+
+func refresh_theme() -> void:
+	if code_edit != null:
+		_apply_code_theme()
 
 func _update_ui():
 	var has := _current_script_id != ""
@@ -393,6 +409,20 @@ func _member_options(obj: String) -> Array:
 		"apperance":
 			return [["col(\"#hex\")", "col(\"#4fc08d\")", "Paint the block: col(\"#4fc08d\")"],
 					["transperency", "transperency", "Block transparency 0..1"]]
+		"player":
+			return [["hurt(n)", "hurt(", "Damage the local player"],
+					["heal(n)", "heal(", "Heal the local player"],
+					["kill()", "kill()", "Kill the local player"],
+					["set_health(n)", "set_health(", "Set health 0..100"],
+					["respawn()", "respawn()", "Respawn the local player"],
+					["health", "health", "Current health"],
+					["alive", "alive", "Is the player alive"],
+					["who", "who", "\"client\" (compare in PlayerTouch)"]]
+		"players":
+			return [["hurt(who, n)", "hurt(", "Damage the player who touched"],
+					["heal(who, n)", "heal(", "Heal the player who touched"],
+					["kill(who)", "kill(", "Kill the player who touched"],
+					["local", "local", "Local player object"]]
 	return []
 
 func _globals_options() -> Array:
@@ -405,6 +435,8 @@ func _globals_options() -> Array:
 		["ipairs(t)", "ipairs(", "Iterate over an array"],
 		["output", "output", "Console: print / clear / pull"],
 		["apperance", "apperance", "Block look: col / transperency"],
+		["player", "player", "Local player: hurt / heal / kill"],
+		["players", "players", "Players by touch: players.hurt(who, n)"],
 		["script", "script", "Current script: parent / Name"],
 		["if", "if ", "Condition"],
 		["while", "while ", "Conditional loop"],
@@ -542,12 +574,20 @@ func _on_run():
 	# Мировой скрипт: применяем к выбранному в редакторе блоку
 	if target == null and _editor and _editor.has_method("_get_selected_block_target"):
 		target = _editor._get_selected_block_target()
+	# Скрипт на модели/группе: script.parent — обычный объект дерева,
+	# а не блок (иначе script.parent был бы nil и скрипт падал).
+	if target == null:
+		var gm_host = _game_main()
+		if gm_host != null and gm_host.has_method("mislua_get_instance"):
+			target = MisLuaAPI.create_instance_for_host(gm_host, str(s.get("ParentId", "")))
 	var app := MisLuaAPI.create_appearance(target)
 	_debug_rt = MisLuaRuntime.new()
 	_debug_rt.on_log = Callable(self, "_log_out")
 	_debug_rt.on_error = func(err): _log_out(str(err), MisLuaConsole.Level.ERROR)
 	var res := _debug_rt.run_script(_current_script_id, code_edit.text, {
 		"apperance": app,
+		# Корень мира для world/workspace/game (редактор: GameMain).
+		"host": _game_main(),
 		# Печать из скрипта: output.print("...") — в консоль редактора
 		"output": MisLuaAPI.create_output(Callable(self, "_log_out")),
 		# Roblox-стиль: script.Name / script.parent (для мирового скрипта —
