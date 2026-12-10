@@ -100,7 +100,8 @@ func apply_appearance(data: Dictionary) -> void:
 		str(data.get("skin", "")),
 		str(data.get("shirt", "")),
 		str(data.get("face", "")),
-		data.get("accessories", {}))
+		data.get("accessories", {}),
+		str(data.get("wornShirt", "")))
 
 
 # Минимальный набор частей, если Player.mbproj недоступен.

@@ -49,6 +49,7 @@ var role := ""
 var skin_color := "#d0b76b"
 var shirt_color := "#8fd06b"
 var face := "happy_smiley"
+var worn_shirt := ""
 var accessories: Dictionary = {}
 var muted := false
 
@@ -557,6 +558,7 @@ func appearance() -> Dictionary:
 		"skin": skin_color,
 		"shirt": shirt_color,
 		"face": face,
+		"wornShirt": worn_shirt,
 		"accessories": accessories.duplicate(true),
 	}
 
@@ -588,6 +590,7 @@ func apply_profile(user: Dictionary) -> void:
 	skin_color = str(user.get("skinColor", skin_color))
 	shirt_color = str(user.get("shirtColor", shirt_color))
 	face = str(user.get("face", face))
+	worn_shirt = str(user.get("wornShirt", worn_shirt))
 	if user.get("accessories") is Dictionary:
 		accessories = (user.get("accessories") as Dictionary).duplicate(true)
 	muted = bool(user.get("chatMuted", muted))
@@ -598,6 +601,7 @@ func sign_out() -> void:
 	username = ""
 	role = ""
 	face = ""
+	worn_shirt = ""
 	muted = false
 	save_config()
 
@@ -995,6 +999,7 @@ func load_config() -> void:
 	skin_color = str(cfg.get_value(SECTION, "skin_color", skin_color))
 	shirt_color = str(cfg.get_value(SECTION, "shirt_color", shirt_color))
 	face = str(cfg.get_value(SECTION, "face", face))
+	worn_shirt = str(cfg.get_value(SECTION, "worn_shirt", worn_shirt))
 	var acc_value = cfg.get_value(SECTION, "accessories", accessories)
 	if acc_value is Dictionary:
 		accessories = (acc_value as Dictionary).duplicate(true)
@@ -1012,6 +1017,7 @@ func save_config() -> void:
 	cfg.set_value(SECTION, "skin_color", skin_color)
 	cfg.set_value(SECTION, "shirt_color", shirt_color)
 	cfg.set_value(SECTION, "face", face)
+	cfg.set_value(SECTION, "worn_shirt", worn_shirt)
 	cfg.set_value(SECTION, "accessories", accessories)
 	cfg.set_value(SECTION, "host_ip", host_ip)
 	cfg.set_value(SECTION, "port", port)

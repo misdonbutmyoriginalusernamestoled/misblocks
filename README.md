@@ -88,6 +88,7 @@ Windows installer sources are in `installer/` (WiX). Linux helpers are in
 | `client/` | Native client UI, session, updates, chat and mobile controls. |
 | `mislua/` | MisLua lexer, parser, runtime, API and script editor. |
 | `mbproj/` | Accessory projects rendered on avatars; each embeds locked player-guide blocks for fitting. |
+| `items/` | Worn T-shirt print textures. |
 | `icons/`, `textures/`, `sounds/`, `misc/` | Art and audio assets. |
 | `docs/` | Russian documentation; English documentation is in `docs/en/`. |
 | `installer/`, `deploy/`, `scripts/` | Packaging and deployment helpers. |

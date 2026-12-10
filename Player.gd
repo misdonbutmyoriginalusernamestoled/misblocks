@@ -595,7 +595,8 @@ func apply_appearance(appearance: Dictionary) -> void:
 		str(appearance.get("skin", "")),
 		str(appearance.get("shirt", "")),
 		str(appearance.get("face", "")),
-		appearance.get("accessories", {}))
+		appearance.get("accessories", {}),
+		str(appearance.get("wornShirt", "")))
 
 
 # Ищет модель игрока: сначала в загруженном мире, потом файл.
@@ -1034,7 +1035,9 @@ func respawn(at_position: Variant = null) -> void:
 		rig.apply_appearance(
 			str(_appearance_cache.get("skin", "")),
 			str(_appearance_cache.get("shirt", "")),
-			str(_appearance_cache.get("face", "")))
+			str(_appearance_cache.get("face", "")),
+			_appearance_cache.get("accessories", {}),
+			str(_appearance_cache.get("wornShirt", "")))
 	respawned.emit()
 	health_changed.emit(health, max_health)
 	# Возвращаем режим мыши: в LOCK-режиме захватываем обратно, иначе

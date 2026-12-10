@@ -246,8 +246,7 @@ func _joint_pivot(key: String, local: Vector3, size: Vector3) -> Vector3:
 
 const FACE_DIR := "res://textures/"
 const FACE_EXT := ".png"
-const FACE_DEFAULT := "happy_smiley"
-# Яркость выше порога считается фоном и становится прозрачной
+const FACE_DEFAULT := "happy_smiley"# Яркость выше порога считается фоном и становится прозрачной
 const FACE_WHITE_CUTOFF := 0.75
 # Зазор между лицом и гранью головы.
 #
@@ -264,6 +263,15 @@ var face_node: MeshInstance3D = null
 var _head_size := Vector3(0.35, 0.25, 0.15)
 # Кэш подготовленных текстур: имя -> ImageTexture с прозрачным фоном
 static var _face_cache: Dictionary = {}
+
+# ---- Футболки -------------------------------------------------------------
+# Покупные принты лежат в items/<id>.png и накладываются на переднюю грань
+# торса отдельной плоскостью. Читаем исходный PNG напрямую, чтобы сохранить
+# альфа-канал, и кэшируем готовые ImageTexture.
+const SHIRT_DIR := "res://items/"
+const SHIRT_EXT := ".png"
+var shirt_design_node: MeshInstance3D = null
+static var _shirt_cache: Dictionary = {}
 
 
 # Ширина головы = ширине лица.
@@ -306,7 +314,7 @@ func _attach_face(head_mesh: MeshInstance3D, size: Vector3) -> void:
 
 # Облик персонажа из аккаунта: кожа на голову/руки/ноги, рубашка на торс,
 # лицо — на голову. Пустые поля оставляют значения из Player.mbproj.
-func apply_appearance(skin_color: String, shirt_color: String, face: String = "", accessories: Dictionary = {}) -> void:
+func apply_appearance(skin_color: String, shirt_color: String, face: String = "", accessories: Dictionary = {}, worn_shirt: String = "") -> void:
 	var skin := skin_color.strip_edges()
 	var shirt := shirt_color.strip_edges()
 	var wanted_face := face.strip_edges()
@@ -319,6 +327,7 @@ func apply_appearance(skin_color: String, shirt_color: String, face: String = ""
 	if not wanted_face.is_empty():
 		set_face(wanted_face)
 	apply_accessories(accessories)
+	_apply_shirt_design(worn_shirt)
 
 
 # Adds the equipped hat/glasses/mask/back projects to the head/torso. The
@@ -516,6 +525,77 @@ func _load_face_texture(name_no_ext: String) -> Texture2D:
 	# create_from_image НЕ сжимает — альфа сохраняется
 	var tex := ImageTexture.create_from_image(img)
 	_face_cache[name_no_ext] = tex
+	return tex
+
+
+# Накладывает принт футболки на переднюю грань торса. Пустой id убирает принт.
+func _apply_shirt_design(item_id: String) -> void:
+	if shirt_design_node != null and is_instance_valid(shirt_design_node):
+		shirt_design_node.queue_free()
+	shirt_design_node = null
+	var id := item_id.strip_edges()
+	if id.is_empty():
+		return
+	# Идентификаторы каталога — [a-z0-9_], как у имён файлов на сайте.
+	if id.length() > 32:
+		return
+	for i in id.length():
+		var code := id.unicode_at(i)
+		var ok := (code >= 97 and code <= 122) or (code >= 48 and code <= 57) or code == 95
+		if not ok:
+			return
+	var texture := _load_shirt_texture(id)
+	if texture == null:
+		push_warning("AvatarRig: shirt design not found: " + id)
+		return
+	var torso = parts.get(PART_TORSO)
+	if torso == null or not is_instance_valid(torso):
+		return
+	var aspect := float(texture.get_width()) / maxf(1.0, float(texture.get_height()))
+	var width := 0.34
+	var height := width / maxf(aspect, 0.01)
+	if height > 0.46:
+		height = 0.46
+		width = height * aspect
+	var quad := QuadMesh.new()
+	quad.size = Vector2(width, height)
+	var node := MeshInstance3D.new()
+	node.name = "ShirtDesign"
+	node.mesh = quad
+	var box := torso.mesh as BoxMesh
+	var depth := box.size.z if box != null else 0.15
+	node.position = Vector3(0, 0, depth * 0.5 + 0.002)
+	var mat := StandardMaterial3D.new()
+	mat.albedo_texture = texture
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.cull_mode = BaseMaterial3D.CULL_BACK
+	mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_OPAQUE_ONLY
+	mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR
+	node.material_override = mat
+	torso.add_child(node)
+	shirt_design_node = node
+
+
+# Читает PNG принта напрямую (сохраняет альфу), с запасным путём через импорт.
+func _load_shirt_texture(item_id: String) -> Texture2D:
+	if _shirt_cache.has(item_id):
+		return _shirt_cache[item_id] as Texture2D
+	var res_path := SHIRT_DIR + item_id + SHIRT_EXT
+	var abs_path := ProjectSettings.globalize_path(res_path)
+	var img: Image = null
+	if FileAccess.file_exists(abs_path):
+		img = Image.load_from_file(abs_path)
+	if img == null and ResourceLoader.exists(res_path):
+		var src := load(res_path) as Texture2D
+		if src != null:
+			img = src.get_image()
+	if img == null:
+		return null
+	img = img.duplicate() as Image
+	img.convert(Image.FORMAT_RGBA8)
+	var tex := ImageTexture.create_from_image(img)
+	_shirt_cache[item_id] = tex
 	return tex
 
 
