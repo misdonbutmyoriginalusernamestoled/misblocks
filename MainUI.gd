@@ -116,6 +116,11 @@ func _create_3d_viewport():
 	# Вьюпорт
 	var viewport = SubViewport.new()
 	viewport.transparent_bg = true
+	# 3D-звук в SubViewport по умолчанию ВЫКЛЮЧЕН. Без этого флага
+	# AudioStreamPlayer3D «играет» (playing = true), но в микшер ничего не
+	# попадает: слушателем считается только корневой вьюпорт, а весь мир
+	# живёт здесь. Именно поэтому звуки в игре молчали.
+	viewport.audio_listener_enable_3d = true
 	viewport.size = panel.size
 	viewport.size_2d_override = panel.size
 	

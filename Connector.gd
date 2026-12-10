@@ -92,9 +92,9 @@ func _ready():
 	
 	var args = OS.get_cmdline_args()
 	for arg in args:
-		if arg.ends_with(".json"):
+		if arg.ends_with(".json") or arg.ends_with(".mbproj") or arg.ends_with(".mproj"):
 			json_path = arg
-			highlight_path = arg.replace(".json", ".highlight.json")
+			highlight_path = FileInteractions.project_highlight_path(arg)
 	
 	file_io = FileInteractions.new()
 	add_child(file_io)
@@ -140,9 +140,13 @@ func _on_project_loaded(data: Dictionary):
 	# работали даже при открытии через диалог (а не только из аргументов).
 	if project_manager and file_io:
 		var pm_path = project_manager.get_project_path()
-		if pm_path != "" and file_io.json_path != pm_path:
+		if pm_path != "":
+			# Вычисляем highlight ОДИН раз и правильно для ЛЮБОГО расширения.
+			# Старый replace(".json", …) на .mbproj ничего не менял, из-за чего
+			# sidecar совпадал с проектом и затирал его строкой CLEAR.
 			file_io.json_path = pm_path
-			file_io.highlight_path = pm_path.replace(".json", ".highlight.json")
+			highlight_path = FileInteractions.project_highlight_path(pm_path)
+			file_io.highlight_path = highlight_path
 	
 	if game_main == null:
 		print("GameMain is null, waiting...")
@@ -360,14 +364,14 @@ func _apply_time_of_day_to_sun():
 		# НЕ тихий выход: отсутствие Sun означает, что свет не создан, и
 		# время суток ни на что не влияет. Раньше здесь стоял просто return,
 		# из-за чего баг с порядком инициализации был невидим.
-		push_warning("_apply_time_of_day_to_sun: нода Sun не найдена — свет не настроен")
+		push_warning("_apply_time_of_day_to_sun: Sun node not found — lighting is not configured")
 		return
 	var elev_deg := sin(PI * (time_of_day - 6.0) / 12.0) * 90.0
 	var azim_deg := -90.0 + (time_of_day / 12.0) * 180.0
 	sun.rotation = Vector3(deg_to_rad(-elev_deg), deg_to_rad(azim_deg), 0)
 	# Энергия и «ночность» — из единого модуля атмосферы
 	sun.light_energy = Atmosphere.sun_energy_for_hour(time_of_day)
-	sun.shadow_enabled = elev_deg > -8.0
+	sun.shadow_enabled = Atmosphere.shadows_on() and elev_deg > -8.0
 	# Ночью меняем и небо с туманом, иначе ночь выглядит как день с тусклым
 	# солнцем — в 2018 небо тоже уходило в тёмно-синий.
 	_refresh_environment_for_time()
@@ -411,43 +415,36 @@ func _refresh_environment_for_time():
 			if typeof(sky_data) == TYPE_DICTIONARY and not sky_data.is_empty():
 				_apply_sky(sky_data)
 
+var _explorer_update_queued := false
+
 func _update_explorer():
 	print("=== UPDATING EXPLORER ===")
 	if explorer_ref:
-		# СНАЧАЛА сущности, ПОТОМ блоки — порядок важен.
-		#
-		# update_blocks() и update_entities() оба перестраивают дерево
-		# ЦЕЛИКОМ. Если позвать только update_blocks, дерево соберётся с
-		# тем списком entities, что остался в Explorer с прошлого раза —
-		# обычно пустым. Отсюда «модели и свет не появляются в Explorer»,
-		# хотя в мире они есть.
-		if game_main != null and game_main.has_method("get_entities"):
-			var ents: Array = game_main.get_entities()
+		# ОДНА перестройка дерева на все три списка.
+		var ents: Array = game_main.get_entities() if game_main != null and game_main.has_method("get_entities") else []
+		var scrs: Array = game_main.get_scripts() if game_main != null and game_main.has_method("get_scripts") else []
+		if explorer_ref.has_method("update_all"):
+			explorer_ref.update_all(ents, scrs, blocks)
+		else:
 			if explorer_ref.has_method("update_entities"):
 				explorer_ref.update_entities(ents)
-			print("Explorer updated with ", ents.size(), " entities")
-		# СКРИПТЫ ТОЖЕ.
-		#
-		# update_*() перестраивают дерево ЦЕЛИКОМ, поэтому в него попадает
-		# только то, что передано последним. Скрипты здесь НЕ передавались:
-		# после дублирования блок с копией скрипта выглядел без него, пока
-		# дерево не перестроит какой-то другой путь. Отсюда «надо обновлять
-		# дерево чтобы скрипт появился».
-		if game_main != null and game_main.has_method("get_scripts"):
-			var scrs: Array = game_main.get_scripts()
 			if explorer_ref.has_method("update_scripts"):
 				explorer_ref.update_scripts(scrs)
-			print("Explorer updated with ", scrs.size(), " scripts")
-		explorer_ref.update_blocks(blocks)
-		print("Explorer updated with ", blocks.size(), " blocks")
-		# Сколько блоков реально привязано к какой-то модели?
-		var with_parent := 0
-		for b in blocks:
-			if is_instance_valid(b) and str(b.get_meta("parent_id", "")) != "":
-				with_parent += 1
-		print("Explorer: blocks with parent_id = ", with_parent, " / ", blocks.size())
+			explorer_ref.update_blocks(blocks)
+		print("Explorer updated: ", ents.size(), " entities, ",
+				scrs.size(), " scripts, ", blocks.size(), " blocks")
 	else:
 		print("❌ No explorer reference!")
+
+func _update_explorer_deferred() -> void:
+	if _explorer_update_queued:
+		return
+	_explorer_update_queued = true
+	call_deferred("_flush_explorer_update")
+
+func _flush_explorer_update() -> void:
+	_explorer_update_queued = false
+	_update_explorer()
 
 func _init_modules():
 	if move_tool:
@@ -554,6 +551,82 @@ func set_blocks(new_blocks: Array) -> void:
 # Vector2.INF — «не задана», тогда берётся текущая позиция курсора.
 var _spawn_screen_point := Vector2.INF
 
+# Последняя позиция курсора НАД 3D-видом (в координатах SubViewport).
+# Нужна для вставки модели из AssetBox: кнопка "Add" находится на панели,
+# и к моменту импорта живой курсор уже не над сценой. Запоминаем последнюю
+# точку, где курсор реально был над вьюпортом, как это делается для меню ПКМ.
+var _last_viewport_mouse := Vector2.INF
+var _last_hover_window_pos := Vector2.INF
+var _viewport_container_cache: SubViewportContainer = null
+
+func _process(_delta: float) -> void:
+	if _camera == null:
+		return
+	var tree := get_tree()
+	if tree == null or tree.root == null:
+		return
+	var win_pos := tree.root.get_mouse_position()
+	if win_pos == _last_hover_window_pos:
+		return
+	_last_hover_window_pos = win_pos
+	var point := _viewport_point_from_window(win_pos)
+	if point == Vector2.INF:
+		return
+	_last_viewport_mouse = point
+
+# Точка курсора в координатах вьюпорта, только если он реально над ним.
+func _viewport_point_from_window(win_pos: Vector2) -> Vector2:
+	var vp := _camera.get_viewport() if _camera != null else null
+	if vp == null:
+		return Vector2.INF
+	var container := _find_viewport_container()
+	if container == null:
+		return Vector2.INF
+	var rect := container.get_global_rect()
+	if not rect.has_point(win_pos):
+		return Vector2.INF
+	var vp_size := vp.get_visible_rect().size
+	var local := win_pos - rect.position
+	if rect.size.x > 0.0 and rect.size.y > 0.0:
+		local = local * Vector2(vp_size.x / rect.size.x, vp_size.y / rect.size.y)
+	return local
+
+# Контейнер 3D-вьюпорта (SubViewportContainer с нашей камерой). Кэшируется,
+# чтобы _process не обходил всё дерево каждый кадр.
+func _find_viewport_container() -> SubViewportContainer:
+	if _viewport_container_cache != null and is_instance_valid(_viewport_container_cache):
+		return _viewport_container_cache
+	var vp := _camera.get_viewport() if _camera != null else null
+	if vp == null:
+		return null
+	var tree := get_tree()
+	if tree == null or tree.root == null:
+		return null
+	var stack: Array[Node] = [tree.root]
+	while not stack.is_empty():
+		var node: Node = stack.pop_back()
+		if node is SubViewportContainer:
+			var svc := node as SubViewportContainer
+			for ch in svc.get_children():
+				if ch == vp:
+					_viewport_container_cache = svc
+					return svc
+		for c in node.get_children():
+			stack.append(c)
+	return null
+
+# Позиция для вставки модели из AssetBox: как у фигур — по лучу из камеры
+# через последнюю точку курсора над 3D-видом. bottom_offset — расстояние от
+# точки вставки (pivot модели) до её низа; по нему модель ставится НА
+# поверхность, а не наполовину внутрь неё.
+func get_model_spawn_position(bottom_offset: float) -> Vector3:
+	var saved := _spawn_screen_point
+	if _last_viewport_mouse != Vector2.INF:
+		_spawn_screen_point = _last_viewport_mouse
+	var pos := _get_spawn_position("Model", maxf(bottom_offset, 0.0))
+	_spawn_screen_point = saved
+	return pos
+
 # Сохраняет точку клика ПЕРЕД открытием контекстного меню.
 # Нужна, потому что меню закрывает обзор: к моменту выбора пункта курсор
 # стоит над меню, и луч уходит не туда, куда щёлкали (см. _get_spawn_position).
@@ -584,6 +657,26 @@ func _tool_block_for(id: String):
 			return block
 	return null
 
+func _selection_frame_ref_for_ids(ids: Array) -> Node3D:
+	if game_main == null or ids.is_empty():
+		return null
+	var first := str(ids[0])
+	var root := ""
+	if game_main.has_method("get_root_entity_id"):
+		root = str(game_main.get_root_entity_id(first))
+	if root == "" and game_main.has_method("_is_entity_id") and game_main._is_entity_id(first):
+		root = first
+	if root == "" or not game_main.has_method("get_primary_part") \
+			or not game_main.has_method("get_block_by_id"):
+		return null
+	var ppid := str(game_main.get_primary_part(root))
+	if ppid == "":
+		return null
+	var ref = game_main.get_block_by_id(ppid)
+	if ref != null and is_instance_valid(ref):
+		return ref
+	return null
+
 # Ставит ручки ВСЕХ активных инструментов в правильное место.
 #
 # Единая точка входа: раньше мув ставил стрелки по центру модели, а ресайз
@@ -602,6 +695,7 @@ func _refresh_tool_handles(selected_id: String) -> void:
 	var half := Vector3.ONE
 	var anchor = _tool_block_for(selected_id)
 	var have := false
+	var single_block := false
 
 	# 1) Модель или группа: центр и габариты по ВСЕМ её блокам.
 	#
@@ -614,7 +708,8 @@ func _refresh_tool_handles(selected_id: String) -> void:
 	if root == "" and game_main != null and game_main.has_method("_is_entity_id"):
 		if game_main._is_entity_id(selected_id):
 			root = selected_id
-	if root != "" and game_main != null and game_main.has_method("get_entity_member_ids"):
+	if root != "" and game_main != null and game_main.has_method("get_entity_member_ids") \
+			and is_whole_model_selection(selected_id):
 		var members: Array = game_main.get_entity_member_ids(root)
 		if members.size() >= 1:
 			var list := []
@@ -648,6 +743,7 @@ func _refresh_tool_handles(selected_id: String) -> void:
 		else:
 			half = anchor.scale / 2.0
 		have = true
+		single_block = true
 
 	if not have:
 		return
@@ -655,112 +751,247 @@ func _refresh_tool_handles(selected_id: String) -> void:
 	if move_tool and move_tool.move_active:
 		move_tool.create_move_arrows_for_center(center, half, anchor)
 	if resize_tool and resize_tool.resize_active:
-		resize_tool._create_resize_handles_for_center(center, half, anchor)
+		resize_tool._create_resize_handles_for_center(center, half, anchor,
+				single_block)
 	if rotate_tool and rotate_tool.rotate_active:
 		rotate_tool._create_rotate_rings_for_center(center, half, anchor)
 
+func _explorer_selection_ids_for_blocks(ids: Array) -> Array:
+	var roots: Array = []
+	var plain: Array = []
+	if game_main == null:
+		return ids.duplicate()
+	var parent_by_id := {}
+	var children_by_parent := {}
+	var entity_ids := {}
+	for block in game_main.blocks:
+		if not is_instance_valid(block) or not block.has_meta("id"):
+			continue
+		var bid := str(block.get_meta("id"))
+		var pid := str(block.get_meta("parent_id", ""))
+		parent_by_id[bid] = pid
+		if not children_by_parent.has(pid):
+			children_by_parent[pid] = []
+		(children_by_parent[pid] as Array).append(bid)
+	for ent in game_main.entities:
+		var eid := str(ent.get("Id", ""))
+		if eid == "":
+			continue
+		var pid := str(ent.get("ParentId", ""))
+		parent_by_id[eid] = pid
+		entity_ids[eid] = true
+		if not children_by_parent.has(pid):
+			children_by_parent[pid] = []
+		(children_by_parent[pid] as Array).append(eid)
+	var selected := {}
+	for raw in ids:
+		selected[str(raw)] = true
+	var root_cache := {}
+	var members_cache := {}
+	for raw in ids:
+		var sid := str(raw)
+		if sid.begins_with("E:"):
+			if not roots.has(sid):
+				roots.append(sid)
+			continue
+		if not root_cache.has(sid):
+			root_cache[sid] = _root_from_parent_index(sid, parent_by_id, entity_ids)
+		var root := str(root_cache[sid])
+		if root == "":
+			if not plain.has(sid):
+				plain.append(sid)
+			continue
+		if not members_cache.has(root):
+			members_cache[root] = _members_from_children_index(root, children_by_parent)
+		var members: Array = members_cache[root]
+		var all := not members.is_empty()
+		for m in members:
+			if not selected.has(str(m)):
+				all = false
+				break
+		if all:
+			var eid := "E:" + root
+			if not roots.has(eid):
+				roots.append(eid)
+		elif not plain.has(sid):
+			plain.append(sid)
+	for pid in plain:
+		roots.append(pid)
+	return roots
+
+func _root_from_parent_index(id: String, parent_by_id: Dictionary, entity_ids: Dictionary) -> String:
+	var cur := id
+	var seen := {}
+	while cur != "" and not seen.has(cur) and parent_by_id.has(cur):
+		seen[cur] = true
+		var p := str(parent_by_id.get(cur, ""))
+		if p == "":
+			return cur if entity_ids.has(cur) else ""
+		cur = p
+	return ""
+
+func _members_from_children_index(root: String, children_by_parent: Dictionary) -> Array:
+	var out: Array = []
+	var stack: Array = [root]
+	while not stack.is_empty():
+		var cur := str(stack.pop_back())
+		for child in children_by_parent.get(cur, []):
+			var cid := str(child)
+			out.append(cid)
+			stack.append(cid)
+	return out
+
 # Выделить несколько блоков сразу (модель/группа целиком): ставим обводки
 # всем членам и помечаем выбранное (для инструментов).
-func select_block_ids(ids: Array):
+func select_block_ids(ids: Array, sync_explorer: bool = true):
+	var t0 := Time.get_ticks_msec()
+	# ОДИН индекс id -> блок. Раньше для каждого id перебирались ВСЕ блоки
+	# (O(N×M)) — выделение сложной модели из сотен блоков подвисало.
+	var by_id: Dictionary = {}
+	for block in blocks:
+		if is_instance_valid(block) and block.has_meta("id"):
+			by_id[str(block.get_meta("id"))] = block
 	var list := []
 	for bid in ids:
-		for block in blocks:
-			if is_instance_valid(block) and block.has_meta("id") and str(block.get_meta("id")) == str(bid):
-				list.append(block)
-				break
+		var key := str(bid)
+		if by_id.has(key):
+			list.append(by_id[key])
 	if not list.is_empty():
 		selected_id = str(ids[0]) if not ids.is_empty() else ""
 		# Ключ для MoveTool: по этому списку двигаются ВСЕ блоки модели,
 		# а не только первый (см. MoveTool._start_drag -> get_multi_selection).
 		multi_selected_ids = ids.duplicate()
+		# Центр/полуразмер считаем ОДИН раз на все инструменты и обводку.
+		var t_bounds := Time.get_ticks_msec()
+		var bounds := _group_bounds(list)
+		var center: Vector3 = bounds.get("center", Vector3.ZERO)
+		var half: Vector3 = bounds.get("half", Vector3.ONE)
+		print("[PERF] Connector.select_block_ids: bounds_ms=", Time.get_ticks_msec() - t_bounds)
+		var t_sel := Time.get_ticks_msec()
 		if selection:
-			# Модель целиком — ЕДИНАЯ обводка вокруг общего AABB
-			selection.select_blocks_unified(list)
-		# Ручки ВСЕХ активных инструментов — по ЦЕНТРУ модели, а не по
-		# первому блоку. Здесь раньше стоял только вызов для MoveTool,
-		# поэтому при мультивыборе ресайз и поворот оставались без ручек.
+			var frame := {"xf": Transform3D(Basis.IDENTITY, center), "size": half * 2.0}
+			selection.select_blocks_unified(list, _selection_frame_ref_for_ids(ids), frame)
+		print("[PERF] Connector.select_block_ids: selection_ms=", Time.get_ticks_msec() - t_sel)
+		var anchor = list[0] if not list.is_empty() else null
+		var t_tools := Time.get_ticks_msec()
 		if move_tool and move_tool.move_active:
-			move_tool.create_move_arrows_for_center(
-				_group_center(list), _group_half(list),
-				list[0] if not list.is_empty() else null)
+			move_tool.create_move_arrows_for_center(center, half, anchor)
 		if resize_tool and resize_tool.resize_active:
-			resize_tool._create_resize_handles_for_center(
-				_group_center(list), _group_half(list),
-				list[0] if not list.is_empty() else null)
+			resize_tool._create_resize_handles_for_center(center, half, anchor)
 		if rotate_tool and rotate_tool.rotate_active:
-			rotate_tool._create_rotate_rings_for_center(
-				_group_center(list), _group_half(list),
-				list[0] if not list.is_empty() else null)
-		# Подсветка в Explorer — ВСЕ выбранные строки.
+			rotate_tool._create_rotate_rings_for_center(center, half, anchor)
+		print("[PERF] Connector.select_block_ids: tools_ms=", Time.get_ticks_msec() - t_tools)
+		# Подсветка в Explorer.
 		#
-		# Раньше здесь вызывался select_block(first)/select_entity(first) для
-		# ПЕРВОГО id. Эти методы делают deselect_all() и выделяют одну
-		# строку, поэтому при мультивыборе подсветка сбрасывалась к одному
-		# объекту — в Explorer «выделялся один».
-		if explorer_ref and explorer_ref.has_method("select_ids"):
-			explorer_ref.select_ids(ids)
-		elif explorer_ref:
-			# Запасной путь для старого API: хотя бы первый элемент
-			var first := str(ids[0]) if not ids.is_empty() else ""
-			var is_entity := false
-			if game_main and game_main.has_method("_is_entity_id"):
-				is_entity = game_main._is_entity_id(first)
-			if is_entity and explorer_ref.has_method("select_entity"):
-				explorer_ref.select_entity(first)
-			elif explorer_ref.has_method("select_block"):
-				explorer_ref.select_block(first)
+		# Для ВЫДЕЛЕНИЯ МОДЕЛИ ЦЕЛИКОМ подсвечиваем ОДНУ строку модели
+		# (E:<id>), а не сотни строк её дочерних блоков. Раньше дерево
+		# пыталось выделить каждый блок модели — это и выглядело как
+		# «выделяется всё внутри», и сильно тормозило.
+		var t_ex := Time.get_ticks_msec()
+		if sync_explorer and explorer_ref:
+			var explorer_ids: Array = _explorer_selection_ids_for_blocks(ids)
+			if explorer_ref.has_method("select_ids"):
+				explorer_ref.select_ids(explorer_ids)
+			else:
+				# Запасной путь для старого API: хотя бы первый элемент
+				var first := str(ids[0]) if not ids.is_empty() else ""
+				var is_entity := false
+				if game_main and game_main.has_method("_is_entity_id"):
+					is_entity = game_main._is_entity_id(first)
+				if is_entity and explorer_ref.has_method("select_entity"):
+					explorer_ref.select_entity(first)
+				elif explorer_ref.has_method("select_block"):
+					explorer_ref.select_block(first)
+		print("[PERF] Connector.select_block_ids: explorer_ms=", Time.get_ticks_msec() - t_ex, " ids=", ids.size(), " total_ms=", Time.get_ticks_msec() - t0)
 	else:
 		_clear_selection()
 
-# Центр общего AABB списка блоков (мировые координаты)
-func _group_center(list: Array) -> Vector3:
-	if list.is_empty():
-		return Vector3.ZERO
+func _group_bounds(list: Array) -> Dictionary:
 	var min_p := Vector3.ZERO
 	var max_p := Vector3.ZERO
 	var started := false
 	for b in list:
 		if not is_instance_valid(b):
 			continue
-		var c = b.position
-		var s = b.get_aabb().size * b.scale
-		if not started:
-			min_p = c - s * 0.5
-			max_p = c + s * 0.5
-			started = true
-		else:
-			min_p = min_p.min(c - s * 0.5)
-			max_p = max_p.max(c + s * 0.5)
+		var mi := b as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		var aabb: AABB = mi.get_aabb()
+		var gt := mi.global_transform
+		for i in range(8):
+			var p: Vector3 = gt * aabb.get_endpoint(i)
+			if not started:
+				min_p = p
+				max_p = p
+				started = true
+			else:
+				min_p = min_p.min(p)
+				max_p = max_p.max(p)
 	if not started:
-		return Vector3.ZERO
-	return (min_p + max_p) * 0.5
+		return {"center": Vector3.ZERO, "half": Vector3.ONE}
+	return {"center": (min_p + max_p) * 0.5, "half": (max_p - min_p) * 0.5}
+
+# Центр общего AABB списка блоков (мировые координаты)
+func _group_center(list: Array) -> Vector3:
+	return _group_bounds(list).get("center", Vector3.ZERO)
 
 # Половина размера общего AABB (для отступа ручек-стрелок)
 func _group_half(list: Array) -> Vector3:
-	if list.is_empty():
-		return Vector3.ONE
-	var min_p := Vector3.ZERO
-	var max_p := Vector3.ZERO
-	var started := false
-	for b in list:
-		if not is_instance_valid(b):
-			continue
-		var c = b.position
-		var s = b.get_aabb().size * b.scale
-		if not started:
-			min_p = c - s * 0.5
-			max_p = c + s * 0.5
-			started = true
-		else:
-			min_p = min_p.min(c - s * 0.5)
-			max_p = max_p.max(c + s * 0.5)
-	if not started:
-		return Vector3.ONE
-	return (max_p - min_p) * 0.5
+	return _group_bounds(list).get("half", Vector3.ONE)
 
 func save_block_to_json(block: MeshInstance3D):
 	if game_main:
 		game_main.save_block_to_json(block)
+
+# Живой пересчёт подписей/декалей после изменения размера блока. Без этого
+# AutoScale и Stretch запоминали габарит на момент загрузки: блок тянули,
+# а текст оставался прежнего размера до перезапуска/пересохранения.
+func refresh_components_for_block(block: MeshInstance3D):
+	if game_main == null or block == null or not is_instance_valid(block):
+		return
+	game_main.refresh_component_fit_for_block(str(block.get_meta("id", "")))
+
+# true, если текущее выделение — МОДЕЛЬ/ГРУППА ЦЕЛИКОМ, а не её дочерний
+# блок. Нужно инструментам (Resize): ресайз дочернего блока не должен
+# растягивать всю модель.
+#
+# Возможные случаи «модель целиком»:
+#   * в Explorer выделена строка самой сущности (selected_entity_id);
+#   * в 3D включён Whole Model и выделены ВСЕ члены модели;
+#   * программно выделен id самой сущности.
+# Одиночный клик по дочернему блоку (Explorer или вьюпорт с выключенным
+# Whole Model) сюда НЕ попадает: selected_entity_id пуст, а мультивыбор
+# содержит только этот блок.
+func is_whole_model_selection(id: String = "") -> bool:
+	var sel: String = selected_id if id == "" else id
+	if sel == "" or game_main == null:
+		return false
+	var gm = game_main
+	var root := ""
+	if gm.has_method("_is_entity_id") and bool(gm._is_entity_id(sel)):
+		root = sel
+	elif gm.has_method("get_root_entity_id"):
+		root = str(gm.get_root_entity_id(sel))
+	if root == "":
+		return false
+	# 1) Строка сущности выбрана в Explorer.
+	if explorer_ref != null and is_instance_valid(explorer_ref):
+		var ex_eid := str(explorer_ref.get("selected_entity_id"))
+		if ex_eid == root:
+			return true
+	# 2) Выделены все члены модели (клик во вьюпорте в режиме Whole Model
+	#    или программный select_block_ids).
+	if gm.has_method("get_entity_member_ids"):
+		var members: Array = gm.get_entity_member_ids(root)
+		if members.size() > 1 and multi_selected_ids.size() > 1 				and multi_selected_ids.size() == members.size():
+			var all_members := true
+			for mid in multi_selected_ids:
+				if not members.has(str(mid)):
+					all_members = false
+					break
+			if all_members:
+				return true
+	return false
 
 func get_selected_id() -> String:
 	return selected_id
@@ -782,11 +1013,15 @@ func set_select_mode(whole_model: bool):
 # Теперь это НАЧАЛО шага: состояние мира запоминается как «до». Конец шага
 # (_commit_undo) вызывается при отпускании мыши — тогда же фиксируется
 # «после» и шаг попадает в историю.
-func _push_undo(label: String = "") -> void:
+func _push_undo(label: String = "") -> bool:
 	if game_main == null or not game_main.has_method("get_world_snapshot"):
-		return
-	UndoHistory.begin(label, game_main.get_world_snapshot())
+		return false
+	var snap: Dictionary = game_main.get_world_snapshot()
+	# begin() сам закроет висящий шаг, если он остался от прерванного
+	# действия, поэтому новая серия не «склеится» со старой.
+	UndoHistory.begin(label, snap)
 	print("↩️ Undo begin: ", label)
+	return UndoHistory.has_pending()
 
 
 # Конец шага истории: фиксируем состояние «после».
@@ -801,24 +1036,55 @@ func _commit_undo() -> void:
 # и после Ctrl+клика во вьюпорте в дереве оставалась выделенной ОДНА
 # строка (её ставил select_block из предыдущего одиночного выбора).
 func set_multi_selection(ids: Array):
+	if ids.is_empty():
+		_clear_selection()
+		return
 	multi_selected_ids = ids.duplicate()
 	var list := []
+	# ОДИН проход по блокам вместо O(N×M). При выделении сотен объектов
+	# вложенный цикл «каждый id × каждый блок» давал заметный лаг.
+	var by_id: Dictionary = {}
+	for block in blocks:
+		if is_instance_valid(block) and block.has_meta("id"):
+			by_id[str(block.get_meta("id"))] = block
 	for bid in ids:
-		for block in blocks:
-			if is_instance_valid(block) and block.has_meta("id") and str(block.get_meta("id")) == str(bid):
-				list.append(block)
-				break
+		var key := str(bid)
+		if by_id.has(key):
+			list.append(by_id[key])
+	if list.is_empty():
+		_clear_selection()
+		return
+	selected_id = str(ids[0])
 	if selection:
-		selection.select_blocks(list)
-	selected_id = str(ids[0]) if not ids.is_empty() else ""
+		# Для нескольких объектов — одна обводка по общему AABB, как у
+		# модели целиком. Отдельные рамки на каждый блок визуально
+		# сливались и не показывали границы группы.
+		if list.size() > 1:
+			selection.select_blocks_unified(list, _selection_frame_ref_for_ids(ids))
+		else:
+			selection.select_blocks(list)
+	# Ручки активного инструмента — по ЦЕНТРУ группы. Раньше
+	# set_multi_selection их вообще не обновлял: после Ctrl+клика стрелки
+	# оставались на старом блоке (или исчезали), и двигать группу было
+	# нечем, хотя сам список выбранных блоков был верным.
+	var bounds := _group_bounds(list)
+	var center: Vector3 = bounds.get("center", Vector3.ZERO)
+	var half: Vector3 = bounds.get("half", Vector3.ONE)
+	var anchor: Node3D = list[0]
+	if move_tool and move_tool.move_active:
+		move_tool.create_move_arrows_for_center(center, half, anchor)
+	if resize_tool and resize_tool.resize_active:
+		resize_tool._create_resize_handles_for_center(center, half, anchor)
+	if rotate_tool and rotate_tool.rotate_active:
+		rotate_tool._create_rotate_rings_for_center(center, half, anchor)
 	# Подсветка ВСЕХ строк в Explorer (см. SceneExplorer.select_ids)
 	if explorer_ref and explorer_ref.has_method("select_ids"):
-		explorer_ref.select_ids(ids)
+		explorer_ref.select_ids(_explorer_selection_ids_for_blocks(ids))
 
 func get_multi_selection() -> Array:
 	return multi_selected_ids
 
-func select_block(block_id: String):
+func select_block(block_id: String, keep_multi: bool = true):
 	print("🔍 Connector.select_block() CALLED with id: ", block_id)
 	# ФОКУС В EXPLORER — ЗДЕСЬ, а не в отдельных обработчиках.
 	#
@@ -843,9 +1109,12 @@ func select_block(block_id: String):
 	# Ctrl+клик во вьюпорте идёт цепочкой: сначала set_multi_selection(),
 	# затем (через Explorer) одиночный select_block для того же блока.
 	# Безусловный clear() обнулял список, и дальше перемещался один объект.
-	if multi_selected_ids.has(block_id):
+	if keep_multi and multi_selected_ids.has(block_id):
 		selected_id = block_id
 		return
+	# Обычный клик (не Ctrl/Shift) по одному из выделенных блоков должен
+	# свернуть мультивыбор до этого блока. keep_multi остаётся true для
+	# программной цепочки «Explorer выбрал тот же блок после Ctrl+клика».
 	multi_selected_ids.clear()
 	selected_id = block_id
 	
@@ -892,19 +1161,34 @@ func select_block(block_id: String):
 # строит обводки напрямую через Selection.select_blocks — не зависит от
 # поиска target_block в Connector.select_block.
 func highlight_blocks(ids: Array):
+	var want := str(ids[0]) if not ids.is_empty() else ""
+	# Отложенный вызов может устареть: не перебиваем более новый выбор.
+	if want != "" and selected_id != "" and want != selected_id and not multi_selected_ids.has(want):
+		print("🔍 highlight_blocks: stale, skip (want=", want, " cur=", selected_id, ")")
+		return
+	var by_id: Dictionary = {}
+	for block in blocks:
+		if is_instance_valid(block) and block.has_meta("id"):
+			by_id[str(block.get_meta("id"))] = block
 	var list := []
 	for bid in ids:
-		for block in blocks:
-			if is_instance_valid(block) and block.has_meta("id") and str(block.get_meta("id")) == str(bid):
-				list.append(block)
-				break
+		var key := str(bid)
+		if by_id.has(key):
+			list.append(by_id[key])
 	if not list.is_empty() and selection:
-		selected_id = str(ids[0]) if not ids.is_empty() else ""
-		selection.select_blocks(list)
+		selected_id = want
+		# Для нескольких блоков — ОДНА общая рамка, а не 12 рёбер на
+		# каждый блок (иначе на большой модели создаются тысячи нод).
+		if list.size() > 1:
+			selection.select_blocks_unified(list, _selection_frame_ref_for_ids(ids))
+		else:
+			selection.select_blocks(list)
 		print("🔍 highlight_blocks: ", list.size(), " outline(s)")
 	else:
 		print("🔍 highlight_blocks: no blocks found")
-		_clear_selection()
+		# Устаревший отложенный вызов не должен снимать текущее выделение.
+		if selected_id == "" or want == selected_id or ids.is_empty():
+			_clear_selection()
 
 func _clear_selection():
 	selected_id = ""
@@ -939,6 +1223,43 @@ func get_selected_block() -> MeshInstance3D:
 func update_block_property(prop: String, value):
 	if game_main == null:
 		return
+
+	# МУЛЬТИВЫБОР: свойства нескольких ГЕОМЕТРИЧЕСКИХ ФИГУР.
+	#
+	# Позиция применяется как смещение относительно «главного» блока —
+	# иначе все фигуры схлопнулись бы в одну точку. Размер, поворот,
+	# цвет, прозрачность и материал ставятся абсолютно всем.
+	if multi_selected_ids.size() > 1:
+		var targets := _multi_block_nodes()
+		if targets.size() == multi_selected_ids.size():
+			var primary := get_selected_block()
+			var delta_axis := -1
+			if prop == "x":
+				delta_axis = 0
+			elif prop == "y":
+				delta_axis = 1
+			elif prop == "z":
+				delta_axis = 2
+			# Смещение считаем ОДИН РАЗ до цикла: после первого обновления
+			# позиция «главного» блока уже новая, и повторный расчёт давал
+			# нулевое смещение для остальных фигур.
+			var delta := 0.0
+			if delta_axis >= 0 and primary != null and is_instance_valid(primary):
+				delta = float(value) - primary.position[delta_axis]
+			for b in targets:
+				if not is_instance_valid(b):
+					continue
+				var v = value
+				if delta_axis >= 0:
+					v = b.position[delta_axis] + delta
+				if game_main.has_method("update_block_property"):
+					game_main.update_block_property(b, prop, v)
+				if prop.begins_with("size_"):
+					_refresh_block_uv(b)
+			return
+		# Смешанный выбор — не трогаем ни один объект.
+		return
+
 	var block = get_selected_block()
 	if block == null:
 		return
@@ -950,11 +1271,39 @@ func update_block_property(prop: String, value):
 	# При правке Size в панели свойств блок менял масштаб, а текстура
 	# оставалась «рассчитанной» на старый размер и растягивалась.
 	if prop.begins_with("size_"):
-		var mat: Material = block.get_surface_override_material(0)
-		if mat == null:
-			mat = block.get_active_material(0)
-		if mat != null:
-			Materials.refresh_uv_scale(mat, block.scale)
+		_refresh_block_uv(block)
+
+
+# Блоки текущего мультивыбора. Если среди id есть сущность/свет/текст —
+# возвращаем пустой список: массово править разрешено только фигуры.
+func _multi_block_nodes() -> Array:
+	var out: Array = []
+	# Один индекс id -> блок, без повторного прохода по всем блокам.
+	var by_id: Dictionary = {}
+	for block in blocks:
+		if is_instance_valid(block) and block.has_meta("id"):
+			by_id[str(block.get_meta("id"))] = block
+	for bid in multi_selected_ids:
+		var sid := str(bid)
+		if sid == "" or sid.begins_with("E:"):
+			return []
+		if game_main != null and game_main.has_method("get_entity") \
+				and not game_main.get_entity(sid).is_empty():
+			return []
+		if not by_id.has(sid):
+			return []
+		out.append(by_id[sid])
+	return out
+
+
+func _refresh_block_uv(block) -> void:
+	if block == null or not is_instance_valid(block):
+		return
+	var mat: Material = block.get_surface_override_material(0)
+	if mat == null:
+		mat = block.get_active_material(0)
+	if mat != null:
+		Materials.refresh_uv_scale(mat, block.scale)
 
 # Изменение свойства компонента Light (Range/Brightness/Color/Angle/LightType)
 func update_light_property(entity_id: String, prop: String, value) -> bool:
@@ -980,10 +1329,35 @@ func update_click_property(entity_id: String, prop: String, value) -> bool:
 		return game_main.update_click_property(entity_id, prop, value)
 	return false
 
+func update_decal_property(entity_id: String, prop: String, value) -> bool:
+	if game_main and game_main.has_method("update_decal_property"):
+		return game_main.update_decal_property(entity_id, prop, value)
+	return false
+
+func update_physicsmove_property(entity_id: String, prop: String, value) -> bool:
+	if game_main and game_main.has_method("update_physicsmove_property"):
+		return game_main.update_physicsmove_property(entity_id, prop, value)
+	return false
+
+func update_weld_property(entity_id: String, prop: String, value) -> bool:
+	if game_main and game_main.has_method("update_weld_property"):
+		return game_main.update_weld_property(entity_id, prop, value)
+	return false
+
+func update_value_property(entity_id: String, prop: String, value) -> bool:
+	if game_main and game_main.has_method("update_value_property"):
+		return game_main.update_value_property(entity_id, prop, value)
+	return false
+
 # Проиграть/остановить звуковой компонент (панель свойств)
 func sound_play(entity_id: String) -> bool:
 	if game_main and game_main.has_method("sound_play"):
 		return game_main.sound_play(entity_id)
+	return false
+
+func sound_preview(entity_id: String) -> bool:
+	if game_main and game_main.has_method("sound_preview"):
+		return game_main.sound_preview(entity_id)
 	return false
 
 func sound_stop(entity_id: String) -> bool:
@@ -1010,7 +1384,7 @@ func refresh_tool_handles():
 	if move_tool and move_tool.move_active:
 		move_tool._remove_move_arrows()
 		move_tool.create_move_arrows_for_center(
-			_group_center(list), _group_half(list), list[0])
+			_group_bounds(list).get("center", Vector3.ZERO), _group_bounds(list).get("half", Vector3.ONE), list[0])
 	if resize_tool and resize_tool.resize_active:
 		resize_tool._remove_resize_handles()
 		resize_tool._create_resize_handles(list[0])
@@ -1074,7 +1448,7 @@ func remove_block(block_id: String):
 	_update_explorer()
 	print("🗑️ Block removed: ", block_id)
 
-func duplicate_block(block_id: String, at_original: bool = false, offset := Vector3(1, 0, 1)) -> MeshInstance3D:
+func duplicate_block(block_id: String, at_original: bool = false, offset := Vector3(1, 0, 1), select_new: bool = true, refresh_explorer: bool = true) -> MeshInstance3D:
 	if game_main == null:
 		return null
 	var block = game_main.get_block_by_id(block_id)
@@ -1083,9 +1457,10 @@ func duplicate_block(block_id: String, at_original: bool = false, offset := Vect
 	var new_block = game_main.duplicate_block(block, at_original, offset)
 	if new_block:
 		blocks = game_main.blocks
-		_update_explorer()
-		if new_block.has_meta("id"):
-			select_block(str(new_block.get_meta("id")))
+		if refresh_explorer:
+			_update_explorer_deferred()
+		if select_new and new_block.has_meta("id"):
+			select_block(str(new_block.get_meta("id")), false)
 		print("🧬 Block duplicated")
 	return new_block
 
@@ -1108,6 +1483,8 @@ func paste_block_from_clipboard(target: Vector3 = Vector3.INF) -> MeshInstance3D
 	var use_target := target != Vector3.INF
 	var delta := _clipboard_target_delta(target) if use_target else Vector3.ZERO
 	var created: Array = []
+	if game_main.has_method("begin_bulk_sync"):
+		game_main.begin_bulk_sync()
 	for meta in block_clipboard:
 		var m = meta.duplicate(true)
 		if use_target:
@@ -1122,6 +1499,8 @@ func paste_block_from_clipboard(target: Vector3 = Vector3.INF) -> MeshInstance3D
 		var b = game_main.add_block_from_metadata(m)
 		if b:
 			created.append(b)
+	if game_main.has_method("end_bulk_sync"):
+		game_main.end_bulk_sync()
 	_paste_offset += 1
 	blocks = game_main.blocks
 	_update_explorer()
@@ -1205,10 +1584,13 @@ func add_block(shape_name: String = "Cube", parent_id: String = ""):
 #
 # Чистая пустота под курсором (луча не во что) — блок ставится на пол перед
 # камерой, как раньше, чтобы он не появлялся «в никуда».
-func _get_spawn_position(shape_name: String = "Cube") -> Vector3:
+func _get_spawn_position(shape_name: String = "Cube", half_h_override: float = -1.0) -> Vector3:
 	# Полувысота блока: на столько поднимаем центр над поверхностью.
+	# Для модели half_h_override — расстояние от её pivot до низа.
 	var half_h := 0.5
-	if game_main != null and game_main.has_method("get_shape_half_height"):
+	if half_h_override >= 0.0:
+		half_h = half_h_override
+	elif game_main != null and game_main.has_method("get_shape_half_height"):
 		half_h = float(game_main.get_shape_half_height(shape_name))
 
 	if _camera == null:
@@ -1353,23 +1735,7 @@ func _window_mouse_to_viewport() -> Vector2:
 	var tree := get_tree()
 	if tree != null and tree.root != null:
 		win_pos = tree.root.get_mouse_position()
-	# Ищем SubViewportContainer этого вьюпорта в дереве
-	var container: Control = null
-	if tree != null:
-		var stack: Array[Node] = [tree.root]
-		while not stack.is_empty():
-			var node: Node = stack.pop_back()
-			if node is SubViewportContainer:
-				var svc := node as SubViewportContainer
-				# Наш контейнер — тот, что содержит нужный SubViewport
-				for ch in svc.get_children():
-					if ch == vp:
-						container = svc
-						break
-				if container != null:
-					break
-			for c in node.get_children():
-				stack.append(c)
+	var container := _find_viewport_container()
 	if container == null:
 		return vp_size * 0.5
 	var local := win_pos - container.get_global_rect().position
@@ -1551,6 +1917,61 @@ func get_rotate_tool() -> RotateTool:
 func get_selection() -> Selection:
 	return selection
 
+# Рамка вокруг КОМПОНЕНТА (TextLabel/Decal/Light/Sound/…).
+# Компонент не является блоком, поэтому обычное выделение его не находило:
+# не было ни рамки, ни ручек, а горячие клавиши работали только через
+# строку Explorer. Здесь строится статичная обводка по мировому габариту
+# ноды, а выделение блока снимается, чтобы Delete/Ctrl+C/Ctrl+D однозначно
+# относились к компоненту.
+func select_entity_outline(entity_id: String) -> bool:
+	if game_main == null or not game_main.has_method("get_entity_node"):
+		return false
+	# Сразу снимаем выделение БЛОКА: иначе при неудаче компонент показан в
+	# панели свойств, а Delete/Ctrl+C всё ещё относятся к старому блоку.
+	selected_id = ""
+	multi_selected_ids.clear()
+	if move_tool:
+		move_tool._remove_move_arrows()
+	if resize_tool:
+		resize_tool._remove_resize_handles()
+	if rotate_tool:
+		rotate_tool._remove_rotate_rings()
+	var node = game_main.get_entity_node(entity_id)
+	var e: Dictionary = game_main.get_entity(entity_id) if game_main.has_method("get_entity") else {}
+	var box: Dictionary = {}
+	if node != null and is_instance_valid(node) and node.has_method("get_editor_box"):
+		box = node.get_editor_box()
+	var ref_node: Node3D = node if (node != null and is_instance_valid(node)) else null
+	if box.is_empty():
+		# Запасной путь: рамка по родительскому блоку. Нужен для
+		# компонентов без собственной геометрии (PhysicsMove/Weld/Value),
+		# а также пока нода ещё не создана.
+		var pb = _tool_block_for(str(e.get("ParentId", "")))
+		if pb == null:
+			if selection:
+				selection.clear_selection()
+			return false
+		var f: Dictionary = {}
+		if selection != null:
+			f = selection.frame_from_blocks([pb], pb)
+		if not f.is_empty():
+			box = {
+				"transform": f["xf"],
+				"size": f["size"]
+			}
+		else:
+			box = {
+				"transform": Transform3D(pb.global_transform.basis.orthonormalized(),
+						pb.global_position),
+				"size": pb.get_aabb().size * pb.scale
+			}
+		ref_node = pb
+	if selection:
+		selection.select_entity_box(
+			box.get("transform", Transform3D.IDENTITY),
+			box.get("size", Vector3.ONE), ref_node)
+	return true
+
 func select_block_by_collider(collider: Node):
 	if collider == null:
 		return
@@ -1571,7 +1992,12 @@ func select_block_by_collider(collider: Node):
 				if root_eid != "":
 					var member_ids: Array = game_main.get_entity_member_ids(root_eid)
 					print("🎯 Whole model selected (", root_eid, "), members: ", member_ids.size())
-					select_block_ids(member_ids)
+					# Обводки — по всем блокам, но строка в Explorer остаётся
+					# строкой МОДЕЛИ: иначе Delete/Ctrl+D работали бы с
+					# блоками, а не с самой моделью.
+					select_block_ids(member_ids, false)
+					if explorer_ref and explorer_ref.has_method("focus_object"):
+						explorer_ref.focus_object(root_eid, false)
 					return
 			select_block(block_id)
 		else:

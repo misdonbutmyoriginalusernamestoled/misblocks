@@ -18,6 +18,7 @@ class_name MisLuaConsole
 enum Level { INFO, WARN, ERROR }
 
 const MAX_LINES := 2000
+const SettingsScript = preload("res://Settings.gd")
 const WINDOW_SIZE := Vector2i(680, 360)
 
 # Пункты меню «⋮»
@@ -25,12 +26,14 @@ const ID_DOCK := 0
 const ID_AUTOSCROLL := 1
 const ID_COPY := 2
 const ID_CLEAR := 3
+const ID_COPY_SELECTED := 4
 
 var output_view: RichTextLabel
 var menu_btn: MenuButton
 var status_label: Label
 
 var _popup: PopupMenu
+var _view_menu: PopupMenu
 var _lines: Array = []   # {"text": String, "level": int, "ts": String}
 var _content: Control = null    # корневой контент (переносится док<->окно)
 var _docked := false
@@ -76,7 +79,6 @@ func _build_content():
 
 	menu_btn = MenuButton.new()
 	menu_btn.text = "⋮"
-	menu_btn.tooltip_text = "Output menu"
 	menu_btn.focus_mode = Control.FOCUS_NONE
 	_style_menu_button(menu_btn)
 
@@ -87,6 +89,7 @@ func _build_content():
 	_popup.add_check_item("Auto-scroll", ID_AUTOSCROLL)
 	_popup.set_item_checked(ID_AUTOSCROLL, _auto_scroll)
 	_popup.add_separator()
+	_popup.add_item("Copy Selected", ID_COPY_SELECTED)
 	_popup.add_item("Copy All", ID_COPY)
 	_popup.add_item("Clear", ID_CLEAR)
 	_popup.id_pressed.connect(_on_menu_pressed)
@@ -106,11 +109,16 @@ func _build_content():
 	output_view.fit_content = false
 	# Текст можно выделять мышью (для копирования фрагмента)
 	output_view.selection_enabled = true
+	# Ctrl+C по выделению и фокус с клавиатуры.
+	output_view.shortcut_keys_enabled = true
+	output_view.focus_mode = Control.FOCUS_ALL
+	output_view.gui_input.connect(_on_output_gui_input)
 	output_view.add_theme_font_override("normal_font", ThemeDB.fallback_font)
 	output_view.add_theme_font_size_override("normal_font_size", 13)
 	output_view.add_theme_color_override("selection_color", Color(0.3, 0.3, 0.3, 0.5))
 	output_view.add_theme_stylebox_override("normal", _bg_style())
 	vbox.add_child(output_view)
+	_build_view_menu()
 
 	status_label = Label.new()
 	status_label.add_theme_font_size_override("font_size", 11)
@@ -299,10 +307,55 @@ func _on_menu_pressed(id: int):
 			_auto_scroll = not _auto_scroll
 			_popup.set_item_checked(ID_AUTOSCROLL, _auto_scroll)
 			_on_auto_scroll_toggled(_auto_scroll)
+		ID_COPY_SELECTED:
+			_copy_selected()
 		ID_COPY:
 			_on_copy_all()
 		ID_CLEAR:
 			_on_clear()
+
+# ---------------------------------------------------------- копирование
+
+# Контекстное меню прямо в тексте вывода: ПКМ -> Copy Selected / Copy All.
+func _build_view_menu():
+	_view_menu = PopupMenu.new()
+	_style_popup(_view_menu)
+	_view_menu.add_item("Copy Selected", ID_COPY_SELECTED)
+	_view_menu.add_item("Copy All", ID_COPY)
+	_view_menu.add_separator()
+	_view_menu.add_item("Clear", ID_CLEAR)
+	_view_menu.id_pressed.connect(_on_menu_pressed)
+	_content.add_child(_view_menu)
+
+func _on_output_gui_input(event: InputEvent):
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT:
+			_show_view_menu()
+			output_view.accept_event()
+	elif event is InputEventKey:
+		var key := event as InputEventKey
+		if key.pressed and not key.echo and key.ctrl_pressed \
+				and key.keycode == KEY_C:
+			if _copy_selected() == "":
+				_on_copy_all()
+			output_view.accept_event()
+
+func _show_view_menu():
+	if _view_menu == null:
+		return
+	var pos := Vector2i(output_view.get_screen_position()
+			+ output_view.get_local_mouse_position())
+	_view_menu.popup(Rect2i(pos, Vector2i.ZERO))
+
+# Копирует выделенный фрагмент. Возвращает скопированный текст.
+func _copy_selected() -> String:
+	if output_view == null:
+		return ""
+	var sel := output_view.get_selected_text()
+	if sel != "":
+		DisplayServer.clipboard_set(sel)
+	return sel
 
 # ---------------------------------------------------------- обработчики
 
@@ -319,7 +372,16 @@ func _on_clear():
 func _on_copy_all():
 	if output_view == null:
 		return
-	DisplayServer.clipboard_set(output_view.text)
+	# .text у RichTextLabel пуст при выводе через add_text(); get_parsed_text()
+	# возвращает именно то, что видно в панели (с таймстампами и ошибками).
+	var txt := output_view.get_parsed_text()
+	if txt == "":
+		var parts: Array = []
+		for e in _lines:
+			parts.append("[" + str(e.get("ts", "")) + "] " + str(e.get("text", "")))
+		txt = "\n".join(parts)
+	if txt != "":
+		DisplayServer.clipboard_set(txt)
 
 func _on_close():
 	hide()

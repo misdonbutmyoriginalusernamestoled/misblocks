@@ -11,6 +11,7 @@ const SeatBlock = preload("res://SeatBlock.gd")
 const SoundNodeScript = preload("res://SoundNode.gd")
 const TextLabelNodeScript = preload("res://TextLabelNode.gd")
 const ClickDetectorNodeScript = preload("res://ClickDetectorNode.gd")
+const DecalNodeScript = preload("res://DecalNode.gd")
 # Геометрия блоков (меш/коллизия/полувысота) — вынесена из этого файла.
 const BlockShapes = preload("res://BlockShapes.gd")
 
@@ -32,6 +33,9 @@ var light_nodes: Dictionary = {}
 var sound_nodes: Dictionary = {}
 var text_nodes: Dictionary = {}
 var click_nodes: Dictionary = {}
+var decal_nodes: Dictionary = {}
+var physicsmove_nodes: Dictionary = {}
+var weld_nodes: Dictionary = {}
 var project_manager: ProjectManager
 var file_io: FileInteractions
 
@@ -145,65 +149,100 @@ func _apply_blocks_data(blocks_data: Array):
 		if typeof(item) != TYPE_DICTIONARY:
 			print("WARNING: Skipping non-dictionary item")
 			continue
-		
-		# Поддержка обоих форматов ключей: верхний регистр (Roblox-style,
-		# пишется сохранением) и нижний (старые/внешние файлы).
-		var pos = Vector3(
-			float(item.get("X", item.get("x", 0))),
-			float(item.get("Y", item.get("y", 0))),
-			float(item.get("Z", item.get("z", 0)))
-		)
-		var shape_type = str(item.get("Type", item.get("type", "Cube")))
-		var block = _create_block_mesh(pos, shape_type)
-		
-		var block_id = str(item.get("Id", item.get("id", "")))
-		if block_id != "":
-			block.set_meta("id", block_id)
-		block.set_meta("name", str(item.get("Name", item.get("name", "Brick"))))
-		
-		var metadata = {
-			"id": block_id,
-			"type": shape_type,
-			"material": item.get("Material", item.get("material", "Plastic")),
-			"color": item.get("Color", item.get("color", "#FFFFFF")),
-			"transparency": item.get("Transparency", item.get("transparency", 0.0)),
-			"parent_id": item.get("ParentId", item.get("parent_id", "")),
-			"rot_x": item.get("RotX", item.get("rot_x", 0.0)),
-			"rot_y": item.get("RotY", item.get("rot_y", 0.0)),
-			"rot_z": item.get("RotZ", item.get("rot_z", 0.0)),
-			"size_x": item.get("SizeX", item.get("size_x", 1.0)),
-			"size_y": item.get("SizeY", item.get("size_y", 1.0)),
-			"size_z": item.get("SizeZ", item.get("size_z", 1.0)),
-			"x": pos.x,
-			"y": pos.y,
-			"z": pos.z,
-			"name": str(item.get("Name", item.get("name", "Brick")))
-		}
-		# ДОП. МЕТАДАННЫЕ ИЗ СНИМКА (Undo/Redo).
-		#
-		# Ключ "_meta" присутствует только в снимках (см. _get_all_blocks_data).
-		# Сначала укладываем его ПОЛНОСТЬЮ, затем известные ключи выше
-		# перекрывают актуальными значениями. Так пользовательские и
-		# служебные свойства блока переживают Ctrl+Z, а позиция/размер/
-		# поворот остаются взятыми из снимка.
-		var extra_meta = item.get("_meta", null)
-		if typeof(extra_meta) == TYPE_DICTIONARY:
-			var merged: Dictionary = (extra_meta as Dictionary).duplicate(true)
-			for k in metadata.keys():
-				merged[k] = metadata[k]
-			metadata = merged
-		# МИГРАЦИЯ СТАРЫХ ПРОЕКТОВ.
-		#
-		# Тонкость SpawnBlock/SeatBlock раньше жила в МЕШЕ, а SizeY был 1.0.
-		# Теперь меш единичный, и толщину задаёт масштаб: старый файл с
-		# SizeY = 1.0 сделал бы площадку обычным кубом.
-		if shape_type == "SpawnBlock" and absf(float(metadata["size_y"]) - 1.0) < 0.001:
-			metadata["size_y"] = SpawnBlock.THICKNESS
-		elif shape_type == "SeatBlock" and absf(float(metadata["size_y"]) - 1.0) < 0.001:
-			metadata["size_y"] = SeatBlock.SEAT_THICKNESS
-		block_metadata[block] = metadata
-		_apply_properties_to_block(block, metadata)
-		blocks.append(block)
+		_create_block_from_entry(item)
+
+# Создаёт ОДИН блок из словаря проекта/снимка и добавляет его в мир.
+# Вынесено из _apply_blocks_data, чтобы Team Create могла применить
+# отдельный блок (upsert), не пересобирая весь мир.
+func _create_block_from_entry(item: Dictionary) -> MeshInstance3D:
+	var meta := _metadata_from_entry(item)
+	var block = _create_block_mesh(Vector3(float(meta["x"]), float(meta["y"]), float(meta["z"])), str(meta["type"]))
+	var block_id := str(meta["id"])
+	if block_id != "":
+		block.set_meta("id", block_id)
+	block.set_meta("name", str(meta.get("name", "Brick")))
+	block_metadata[block] = meta
+	_apply_properties_to_block(block, meta)
+	blocks.append(block)
+	if str(meta.get("type", "")) == "Sculpture" and typeof(meta.get("sculpture_ops", null)) == TYPE_ARRAY:
+		call_deferred("_deferred_rebuild_sculpture", str(block.get_meta("id", "")))
+	return block
+
+# Единый разбор словаря блока (верхний или нижний регистр ключей).
+func _metadata_from_entry(item: Dictionary) -> Dictionary:
+	var pos = Vector3(
+		float(item.get("X", item.get("x", 0))),
+		float(item.get("Y", item.get("y", 0))),
+		float(item.get("Z", item.get("z", 0)))
+	)
+	var shape_type = str(item.get("Type", item.get("type", "Cube")))
+	var metadata = {
+		"id": str(item.get("Id", item.get("id", ""))),
+		"type": shape_type,
+		"material": item.get("Material", item.get("material", "Plastic")),
+		"color": item.get("Color", item.get("color", "#FFFFFF")),
+		"transparency": item.get("Transparency", item.get("transparency", 0.0)),
+		"parent_id": item.get("ParentId", item.get("parent_id", "")),
+		"rot_x": item.get("RotX", item.get("rot_x", 0.0)),
+		"rot_y": item.get("RotY", item.get("rot_y", 0.0)),
+		"rot_z": item.get("RotZ", item.get("rot_z", 0.0)),
+		"size_x": item.get("SizeX", item.get("size_x", 1.0)),
+		"size_y": item.get("SizeY", item.get("size_y", 1.0)),
+		"size_z": item.get("SizeZ", item.get("size_z", 1.0)),
+		"x": pos.x,
+		"y": pos.y,
+		"z": pos.z,
+		"name": str(item.get("Name", item.get("name", "Brick"))),
+		"anchored": bool(item.get("Anchored", item.get("anchored", true))),
+		"can_collide": bool(item.get("CanCollide", item.get("can_collide", true))),
+		"locked": bool(item.get("Locked", item.get("locked", false))),
+		"sculpt_negate": bool(item.get("SculptNegate", item.get("sculpt_negate", false))),
+		"sculpt_role": str(item.get("SculptRole", item.get("sculpt_role", ""))),
+		"sculpture_ops": (item.get("SculptureOps", item.get("sculpture_ops", [])) as Array).duplicate(true) if typeof(item.get("SculptureOps", item.get("sculpture_ops", null))) == TYPE_ARRAY else [],
+		"sculpture_use_single_color": bool(item.get("SculptureUseSingleColor", item.get("sculpture_use_single_color", (not bool(item.get("SculptureSeparatedColors", item.get("sculpture_separated_colors", false)))) if (item.has("SculptureSeparatedColors") or item.has("sculpture_separated_colors")) else false)))
+	}
+	# ДОП. МЕТАДАННЫЕ ИЗ СНИМКА (Undo/Redo).
+	#
+	# Ключ "_meta" присутствует только в снимках (см. _get_all_blocks_data).
+	# Сначала укладываем его ПОЛНОСТЬЮ, затем известные ключи выше
+	# перекрывают актуальными значениями. Так пользовательские и
+	# служебные свойства блока переживают Ctrl+Z, а позиция/размер/
+	# поворот остаются взятыми из снимка.
+	var extra_meta = item.get("_meta", null)
+	if typeof(extra_meta) == TYPE_DICTIONARY:
+		var merged: Dictionary = (extra_meta as Dictionary).duplicate(true)
+		for k in metadata.keys():
+			merged[k] = metadata[k]
+		metadata = merged
+	# МИГРАЦИЯ СТАРЫХ ПРОЕКТОВ.
+	#
+	# Тонкость SpawnBlock/SeatBlock раньше жила в МЕШЕ, а SizeY был 1.0.
+	# Теперь меш единичный, и толщину задаёт масштаб: старый файл с
+	# SizeY = 1.0 сделал бы площадку обычным кубом.
+	if shape_type == "SpawnBlock" and absf(float(metadata["size_y"]) - 1.0) < 0.001:
+		metadata["size_y"] = SpawnBlock.THICKNESS
+	elif shape_type == "SeatBlock" and absf(float(metadata["size_y"]) - 1.0) < 0.001:
+		metadata["size_y"] = SeatBlock.SEAT_THICKNESS
+	return metadata
+
+# Публичная точка для Team Create: применить один блок (создать или
+# обновить существующий с тем же id). Возвращает ноду блока.
+func apply_block_data(item: Dictionary) -> MeshInstance3D:
+	if typeof(item) != TYPE_DICTIONARY:
+		return null
+	var block_id = str(item.get("Id", item.get("id", "")))
+	var existing = get_block_by_id(block_id) if not block_id.is_empty() else null
+	if existing == null:
+		return _create_block_from_entry(item)
+	# Обновление на месте: не пересоздаём ноду, чтобы выделение и ссылки
+	# (Connector, панель свойств) не «отваливались» на каждом изменении.
+	var meta := _metadata_from_entry(item)
+	block_metadata[existing] = meta
+	existing.set_meta("name", str(meta.get("name", "Brick")))
+	_apply_properties_to_block(existing, meta)
+	if str(meta.get("type", "")) == "Sculpture" and typeof(meta.get("sculpture_ops", null)) == TYPE_ARRAY:
+		call_deferred("_deferred_rebuild_sculpture", str(existing.get_meta("id", "")))
+	return existing
 
 func _create_block_mesh(pos, shape_name: String = "Cube"):
 	var block = MeshInstance3D.new()
@@ -226,6 +265,452 @@ func _create_block_mesh(pos, shape_name: String = "Cube"):
 	parent.add_child(block)
 	return block
 
+# ==================== GAP FILL ====================
+#
+# Закрывает проём между двумя блоками треугольной призмой.
+# points: 6 мировых точек — нижний треугольник (3) + верхний (3).
+# В метаданные пишутся ЛОКАЛЬНЫЕ точки (относительно центра блока), чтобы
+# меш корректно переживал перемещение/поворот и сохранение в JSON.
+func add_gap_fill_block(points: PackedVector3Array,
+		color_html: String = "#FF8C00", mat_name: String = "Plastic") -> MeshInstance3D:
+	if points.size() != 6:
+		return null
+	var centroid := Vector3.ZERO
+	for p in points:
+		centroid += p
+	centroid /= 6.0
+	var flat: Array = []
+	for p in points:
+		var local: Vector3 = p - centroid
+		flat.append(local.x)
+		flat.append(local.y)
+		flat.append(local.z)
+
+	var block = _create_block_mesh(centroid, "GapFill")
+	var block_id := _generate_unique_id()
+	block.set_meta("id", block_id)
+	block.set_meta("name", "GapFill")
+	var metadata := {
+		"id": block_id,
+		"type": "GapFill",
+		"material": mat_name,
+		"color": color_html,
+		"transparency": 0.0,
+		"parent_id": "",
+		"rot_x": 0.0,
+		"rot_y": 0.0,
+		"rot_z": 0.0,
+		"size_x": 1.0,
+		"size_y": 1.0,
+		"size_z": 1.0,
+		"x": centroid.x,
+		"y": centroid.y,
+		"z": centroid.z,
+		"name": "GapFill",
+		"anchored": true,
+		"can_collide": true,
+		"locked": false,
+		"gap_points": flat
+	}
+	block_metadata[block] = metadata
+	_apply_properties_to_block(block, metadata)
+	blocks.append(block)
+	_sync_blocks_to_project()
+	print("🔺 GapFill created: ", block_id)
+	return block
+
+# Перестраивает меш и коллизию GapFill из gap_points. Вызывается при
+# создании, загрузке проекта и восстановлении из Undo.
+func _rebuild_gap_fill_geometry(block, metadata: Dictionary) -> bool:
+	var pts := BlockShapes.points_from_flat(metadata.get("gap_points", []))
+	if pts.size() != 6:
+		return false
+	var mesh := BlockShapes.make_prism_mesh(pts)
+	block.mesh = mesh
+	for child in block.get_children():
+		if child is StaticBody3D:
+			for shape_child in child.get_children():
+				if shape_child is CollisionShape3D:
+					var convex: Shape3D = mesh.create_convex_shape()
+					if convex != null:
+						(shape_child as CollisionShape3D).shape = convex
+	return true
+
+func _is_sculpture_block(block) -> bool:
+	return block != null and is_instance_valid(block) and str(block.get_meta("type", "")) == "Sculpture"
+
+func _is_negated_block(block) -> bool:
+	if block == null or not is_instance_valid(block):
+		return false
+	if bool(block.get_meta("sculpt_negate", false)):
+		return true
+	if block_metadata.has(block):
+		return bool((block_metadata[block] as Dictionary).get("sculpt_negate", false))
+	return false
+
+func _set_block_negated(block, negated: bool) -> void:
+	if block == null or not is_instance_valid(block) or not block_metadata.has(block):
+		return
+	var meta: Dictionary = block_metadata[block]
+	meta["sculpt_negate"] = negated
+	meta["sculpt_role"] = "negate" if negated else ""
+	block.set_meta("sculpt_negate", negated)
+	block.set_meta("sculpt_role", meta["sculpt_role"])
+	_apply_properties_to_block(block, meta)
+	_sync_blocks_to_project()
+
+func _shape_to_csg(shape_name: String, parent_node: Node3D):
+	var n: CSGShape3D = null
+	match shape_name:
+		"Sphere":
+			n = CSGSphere3D.new()
+			(n as CSGSphere3D).radius = 0.5
+		"Cylinder":
+			n = CSGCylinder3D.new()
+			var c := n as CSGCylinder3D
+			c.radius = 0.5
+			c.height = 1.0
+			c.sides = 24
+		"Wedge":
+			n = CSGPolygon3D.new()
+			var p := n as CSGPolygon3D
+			p.polygon = PackedVector2Array([Vector2(-0.5, -0.5), Vector2(0.5, -0.5), Vector2(0.5, 0.5)])
+			p.depth = 1.0
+			p.position = Vector3(0, 0, 0.5)
+		"Torus":
+			n = CSGTorus3D.new()
+			var t := n as CSGTorus3D
+			t.inner_radius = 0.35
+			t.outer_radius = 0.55
+			t.sides = 24
+			t.ring_sides = 16
+		_:
+			n = CSGBox3D.new()
+			(n as CSGBox3D).size = Vector3.ONE
+	n.operation = CSGShape3D.OPERATION_UNION
+	if parent_node != null:
+		parent_node.add_child(n)
+	return n
+
+func _block_csg_transform(block) -> Transform3D:
+	return block.global_transform
+
+func _sculpture_snapshot_block(block) -> Dictionary:
+	if block == null or not is_instance_valid(block) or not block_metadata.has(block):
+		return {}
+	var meta: Dictionary = (block_metadata[block] as Dictionary).duplicate(true)
+	var xf: Transform3D = block.global_transform
+	meta["world_pos"] = {"x": xf.origin.x, "y": xf.origin.y, "z": xf.origin.z}
+	var basis := xf.basis.orthonormalized()
+	meta["world_basis"] = [
+		basis.x.x, basis.x.y, basis.x.z,
+		basis.y.x, basis.y.y, basis.y.z,
+		basis.z.x, basis.z.y, basis.z.z
+	]
+	meta["world_scale"] = {"x": block.scale.x, "y": block.scale.y, "z": block.scale.z}
+	return meta
+
+func _sculpture_operand_from_snapshot(snap: Dictionary, op: String) -> Dictionary:
+	return {"op": op, "block": snap.duplicate(true)}
+
+func _build_sculpture_csg(ops: Array, with_materials: bool = false) -> CSGCombiner3D:
+	var root := CSGCombiner3D.new()
+	root.operation = CSGShape3D.OPERATION_UNION
+	for entry in ops:
+		if typeof(entry) != TYPE_DICTIONARY:
+			continue
+		var e: Dictionary = entry
+		var b: Dictionary = e.get("block", {})
+		if b.is_empty():
+			continue
+		var shape_name := str(b.get("type", "Cube"))
+		var csg = _shape_to_csg(shape_name, root)
+		var pos_d = b.get("world_pos", {})
+		var sc_d = b.get("world_scale", {})
+		var pos := Vector3(float(pos_d.get("x", b.get("x", 0))), float(pos_d.get("y", b.get("y", 0))), float(pos_d.get("z", b.get("z", 0))))
+		var sc := Vector3(float(sc_d.get("x", b.get("size_x", 1))), float(sc_d.get("y", b.get("size_y", 1))), float(sc_d.get("z", b.get("size_z", 1))))
+		var basis := Basis.IDENTITY
+		var wb = b.get("world_basis", null)
+		if typeof(wb) == TYPE_ARRAY and (wb as Array).size() == 9:
+			var a: Array = wb
+			basis = Basis(Vector3(float(a[0]), float(a[1]), float(a[2])), Vector3(float(a[3]), float(a[4]), float(a[5])), Vector3(float(a[6]), float(a[7]), float(a[8])))
+		elif typeof(wb) == TYPE_DICTIONARY and wb.has("x") and wb.has("y") and wb.has("z"):
+			basis = Basis(Vector3(float(wb.x.x),float(wb.x.y),float(wb.x.z)), Vector3(float(wb.y.x),float(wb.y.y),float(wb.y.z)), Vector3(float(wb.z.x),float(wb.z.y),float(wb.z.z)))
+		else:
+			basis = Basis.from_euler(Vector3(deg_to_rad(float(b.get("rot_x", 0))), deg_to_rad(float(b.get("rot_y", 0))), deg_to_rad(float(b.get("rot_z", 0)))))
+		csg.transform = Transform3D(basis.scaled(sc), pos)
+		var op := str(e.get("op", "union"))
+		csg.operation = CSGShape3D.OPERATION_SUBTRACTION if op == "subtract" else CSGShape3D.OPERATION_UNION
+		if with_materials:
+			csg.material = _sculpture_op_material(e)
+	return root
+
+func _sculpture_op_material(op: Dictionary) -> Material:
+	var bm: Dictionary = op.get("block", {}) as Dictionary
+	var color := Color(str(bm.get("color", "#FFFFFF")))
+	var alpha := 1.0 - float(bm.get("transparency", 0.0))
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(color.r, color.g, color.b, clampf(alpha, 0.0, 1.0))
+	if alpha < 1.0:
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.cull_mode = BaseMaterial3D.CULL_BACK
+	var mat_name := str(bm.get("material", "Plastic"))
+	var sc := Vector3(float(bm.get("world_scale", {}).get("x", bm.get("size_x", 1.0))), float(bm.get("world_scale", {}).get("y", bm.get("size_y", 1.0))), float(bm.get("world_scale", {}).get("z", bm.get("size_z", 1.0))))
+	return Materials.apply(mat, mat_name, sc)
+
+func _sculpture_arrays_to_local(arrays: Array, center: Vector3) -> Array:
+	var out := arrays.duplicate()
+	var verts: PackedVector3Array = out[Mesh.ARRAY_VERTEX]
+	for i in verts.size():
+		verts[i] = verts[i] - center
+	out[Mesh.ARRAY_VERTEX] = verts
+	return out
+
+func _bake_sculpture_mesh(ops: Array, use_single_color: bool = false, local_center: Vector3 = Vector3.ZERO) -> ArrayMesh:
+	if ops.is_empty() or parent == null or not is_instance_valid(parent):
+		return null
+	if use_single_color:
+		var root := _build_sculpture_csg(ops, false)
+		root.visible = false
+		parent.add_child(root)
+		await get_tree().process_frame
+		var mesh: ArrayMesh = root.bake_static_mesh() if is_instance_valid(root) else null
+		if is_instance_valid(root):
+			root.queue_free()
+		return _mesh_to_local(mesh, local_center)
+	var final_root := _build_sculpture_csg(ops, false)
+	final_root.visible = false
+	parent.add_child(final_root)
+	await get_tree().process_frame
+	var final_baked: ArrayMesh = final_root.bake_static_mesh() if is_instance_valid(final_root) else null
+	if is_instance_valid(final_root):
+		final_root.queue_free()
+	if final_baked == null or final_baked.get_surface_count() == 0:
+		return null
+	var out := ArrayMesh.new()
+	for entry in ops:
+		if typeof(entry) != TYPE_DICTIONARY:
+			continue
+		var e: Dictionary = entry
+		if str(e.get("op", "union")) == "subtract":
+			continue
+		var bm: Dictionary = e.get("block", {})
+		var comb := CSGCombiner3D.new()
+		comb.operation = CSGShape3D.OPERATION_UNION
+		var baked_csg := CSGMesh3D.new()
+		baked_csg.mesh = final_baked
+		baked_csg.operation = CSGShape3D.OPERATION_UNION
+		comb.add_child(baked_csg)
+		var piece: CSGShape3D = _shape_to_csg(str(bm.get("type", "Cube")), comb)
+		if piece == null:
+			comb.queue_free()
+			continue
+		var pos_d = bm.get("world_pos", {})
+		var sc_d = bm.get("world_scale", {})
+		var pos := Vector3(float(pos_d.get("x", bm.get("x", 0))), float(pos_d.get("y", bm.get("y", 0))), float(pos_d.get("z", bm.get("z", 0))))
+		var sc := Vector3(float(sc_d.get("x", bm.get("size_x", 1))), float(sc_d.get("y", bm.get("size_y", 1))), float(sc_d.get("z", bm.get("size_z", 1))))
+		var basis := Basis.IDENTITY
+		var wb = bm.get("world_basis", null)
+		if typeof(wb) == TYPE_ARRAY and (wb as Array).size() == 9:
+			var a: Array = wb
+			basis = Basis(Vector3(float(a[0]), float(a[1]), float(a[2])), Vector3(float(a[3]), float(a[4]), float(a[5])), Vector3(float(a[6]), float(a[7]), float(a[8])))
+		elif typeof(wb) == TYPE_DICTIONARY and wb.has("x") and wb.has("y") and wb.has("z"):
+			basis = Basis(Vector3(float(wb.x.x),float(wb.x.y),float(wb.x.z)), Vector3(float(wb.y.x),float(wb.y.y),float(wb.y.z)), Vector3(float(wb.z.x),float(wb.z.y),float(wb.z.z)))
+		else:
+			basis = Basis.from_euler(Vector3(deg_to_rad(float(bm.get("rot_x", 0))), deg_to_rad(float(bm.get("rot_y", 0))), deg_to_rad(float(bm.get("rot_z", 0)))))
+		piece.transform = Transform3D(basis.scaled(sc), pos)
+		piece.operation = CSGShape3D.OPERATION_INTERSECTION
+		comb.visible = false
+		parent.add_child(comb)
+		await get_tree().process_frame
+		var part_mesh: ArrayMesh = comb.bake_static_mesh() if is_instance_valid(comb) else null
+		if is_instance_valid(comb):
+			comb.queue_free()
+		if part_mesh == null or part_mesh.get_surface_count() == 0:
+			continue
+		var mat := _sculpture_op_material(e)
+		for si in range(part_mesh.get_surface_count()):
+			var arrays := part_mesh.surface_get_arrays(si)
+			arrays = _sculpture_arrays_to_local(arrays, local_center)
+			out.add_surface_from_arrays(part_mesh.surface_get_primitive_type(si), arrays)
+			out.surface_set_material(out.get_surface_count() - 1, mat)
+	return out
+
+func _mesh_to_local(mesh: ArrayMesh, center: Vector3) -> ArrayMesh:
+	if mesh == null:
+		return null
+	var out := ArrayMesh.new()
+	for si in range(mesh.get_surface_count()):
+		var arrays := mesh.surface_get_arrays(si)
+		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		for i in verts.size():
+			verts[i] = verts[i] - center
+		arrays[Mesh.ARRAY_VERTEX] = verts
+		out.add_surface_from_arrays(mesh.surface_get_primitive_type(si), arrays)
+		var mat = mesh.surface_get_material(si)
+		if mat != null:
+			out.surface_set_material(out.get_surface_count() - 1, mat)
+	return out
+
+func _apply_sculpture_mesh(block, mesh: ArrayMesh, has_per_surface_materials: bool = false) -> void:
+	if block == null or not is_instance_valid(block):
+		return
+	block.mesh = mesh if mesh != null else BoxMesh.new()
+	block.set_meta("_sculpture_mesh_has_materials", has_per_surface_materials)
+	if has_per_surface_materials and mesh != null:
+		for i in range(mesh.get_surface_count()):
+			block.set_surface_override_material(i, null)
+	for child in block.get_children():
+		if child is StaticBody3D:
+			for sc in child.get_children():
+				if sc is CollisionShape3D:
+					if mesh != null and mesh.get_surface_count() > 0:
+						var shape = mesh.create_trimesh_shape()
+						if shape != null:
+							(sc as CollisionShape3D).shape = shape
+							sc.position = Vector3.ZERO
+							sc.scale = Vector3.ONE
+					else:
+						var box := BoxShape3D.new()
+						box.size = Vector3.ONE
+						(sc as CollisionShape3D).shape = box
+
+func _sculpture_center(ops: Array) -> Vector3:
+	var c := Vector3.ZERO
+	var n := 0
+	for entry in ops:
+		if typeof(entry) != TYPE_DICTIONARY:
+			continue
+		var b: Dictionary = (entry as Dictionary).get("block", {})
+		var p = b.get("world_pos", {})
+		if typeof(p) == TYPE_DICTIONARY:
+			c += Vector3(float(p.get("x", 0)), float(p.get("y", 0)), float(p.get("z", 0)))
+			n += 1
+	if n > 0:
+		c /= float(n)
+	return c
+
+func _sculpture_rebase_ops(ops: Array, from_origin: Vector3, to_origin: Vector3, from_basis: Basis, to_basis: Basis) -> Array:
+	var delta_basis := to_basis * from_basis.inverse()
+	var out: Array = []
+	for raw in ops:
+		if typeof(raw) != TYPE_DICTIONARY:
+			continue
+		var e: Dictionary = (raw as Dictionary).duplicate(true)
+		var bm: Dictionary = (e.get("block", {}) as Dictionary).duplicate(true)
+		if bm.is_empty():
+			out.append(e)
+			continue
+		var wpv = bm.get("world_pos", {})
+		var wp := Vector3(float(wpv.get("x", bm.get("x", 0))), float(wpv.get("y", bm.get("y", 0))), float(wpv.get("z", bm.get("z", 0)))) if typeof(wpv) == TYPE_DICTIONARY else Vector3(float(bm.get("x",0)),float(bm.get("y",0)),float(bm.get("z",0)))
+		wp = to_origin + delta_basis * (wp - from_origin)
+		var wbv = bm.get("world_basis", null)
+		var wb := Basis.IDENTITY
+		if typeof(wbv) == TYPE_ARRAY and (wbv as Array).size() == 9:
+			var a: Array = wbv
+			wb = Basis(Vector3(float(a[0]),float(a[1]),float(a[2])), Vector3(float(a[3]),float(a[4]),float(a[5])), Vector3(float(a[6]),float(a[7]),float(a[8])))
+		elif typeof(wbv) == TYPE_DICTIONARY and wbv.has("x") and wbv.has("y") and wbv.has("z"):
+			wb = Basis(Vector3(float(wbv.x.x),float(wbv.x.y),float(wbv.x.z)), Vector3(float(wbv.y.x),float(wbv.y.y),float(wbv.y.z)), Vector3(float(wbv.z.x),float(wbv.z.y),float(wbv.z.z)))
+		else:
+			wb = Basis.from_euler(Vector3(deg_to_rad(float(bm.get("rot_x",0))), deg_to_rad(float(bm.get("rot_y",0))), deg_to_rad(float(bm.get("rot_z",0)))))
+		wb = (delta_basis * wb).orthonormalized()
+		bm["world_pos"] = {"x": wp.x, "y": wp.y, "z": wp.z}
+		bm["world_basis"] = [wb.x.x,wb.x.y,wb.x.z, wb.y.x,wb.y.y,wb.y.z, wb.z.x,wb.z.y,wb.z.z]
+		bm["x"] = wp.x; bm["y"] = wp.y; bm["z"] = wp.z
+		var eu := wb.get_euler()
+		bm["rot_x"] = rad_to_deg(eu.x); bm["rot_y"] = rad_to_deg(eu.y); bm["rot_z"] = rad_to_deg(eu.z)
+		e["block"] = bm
+		out.append(e)
+	return out
+
+func _rebuild_sculpture_geometry(block, metadata: Dictionary, serial: int = -1) -> bool:
+	var ops = metadata.get("sculpture_ops", [])
+	if typeof(ops) != TYPE_ARRAY or (ops as Array).is_empty():
+		return false
+	var target_pos := Vector3(float(metadata.get("x", block.position.x)), float(metadata.get("y", block.position.y)), float(metadata.get("z", block.position.z)))
+	var target_rot := Vector3(deg_to_rad(float(metadata.get("rot_x", 0.0))), deg_to_rad(float(metadata.get("rot_y", 0.0))), deg_to_rad(float(metadata.get("rot_z", 0.0))))
+	var target_scale := Vector3(float(metadata.get("size_x", block.scale.x)), float(metadata.get("size_y", block.scale.y)), float(metadata.get("size_z", block.scale.z)))
+	var target_basis := Basis.from_euler(target_rot).scaled(target_scale)
+	var has_origin := metadata.has("sculpt_origin_x") and metadata.has("sculpt_origin_y") and metadata.has("sculpt_origin_z")
+	var old_origin := Vector3(float(metadata.get("sculpt_origin_x", target_pos.x)), float(metadata.get("sculpt_origin_y", target_pos.y)), float(metadata.get("sculpt_origin_z", target_pos.z)))
+	var old_basis := Basis.IDENTITY
+	if metadata.has("sculpt_origin_basis") and typeof(metadata.get("sculpt_origin_basis")) == TYPE_ARRAY and (metadata.get("sculpt_origin_basis") as Array).size() == 9:
+		var a: Array = metadata.get("sculpt_origin_basis")
+		old_basis = Basis(Vector3(float(a[0]),float(a[1]),float(a[2])), Vector3(float(a[3]),float(a[4]),float(a[5])), Vector3(float(a[6]),float(a[7]),float(a[8])))
+	elif has_origin:
+		old_basis = target_basis
+	var origin_changed := (not has_origin) or old_origin.distance_to(target_pos) > 0.0001 or not old_basis.is_equal_approx(target_basis)
+	if has_origin and origin_changed:
+		ops = _sculpture_rebase_ops(ops, old_origin, target_pos, old_basis, target_basis)
+	if not has_origin:
+		metadata["sculpt_origin_x"] = target_pos.x
+		metadata["sculpt_origin_y"] = target_pos.y
+		metadata["sculpt_origin_z"] = target_pos.z
+		metadata["sculpt_origin_basis"] = [1,0,0,0,1,0,0,0,1]
+	metadata["sculpture_ops"] = (ops as Array).duplicate(true)
+	block.set_meta("sculpture_ops", (ops as Array).duplicate(true))
+	var use_single_color := bool(metadata.get("sculpture_use_single_color", false))
+	var mesh: ArrayMesh = await _bake_sculpture_mesh(ops, use_single_color, target_pos)
+	if not is_instance_valid(block):
+		return false
+	if serial >= 0 and int(block.get_meta("_sculpt_rebuild_serial", -1)) != serial:
+		return false
+	if mesh == null or mesh.get_surface_count() == 0:
+		return false
+	var final_origin := target_pos
+	if not has_origin:
+		var aabb := mesh.get_aabb()
+		var center_offset := aabb.position + aabb.size * 0.5
+		if center_offset.length() > 0.001:
+			final_origin = target_pos + center_offset
+			mesh = _mesh_to_local(mesh, center_offset)
+	_apply_sculpture_mesh(block, mesh, not use_single_color)
+	if use_single_color:
+		var color := Color(str(metadata.get("color", "#FFFFFF")))
+		var alpha := 1.0 - float(metadata.get("transparency", 0.0))
+		var smat := StandardMaterial3D.new()
+		smat.albedo_color = Color(color.r, color.g, color.b, clampf(alpha, 0.0, 1.0))
+		if alpha < 1.0:
+			smat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		smat.cull_mode = BaseMaterial3D.CULL_BACK
+		var mat_out: Material = Materials.apply(smat, str(metadata.get("material", "Plastic")), Vector3.ONE)
+		for i in range(block.mesh.get_surface_count()):
+			block.set_surface_override_material(i, mat_out)
+	block.position = final_origin
+	block.scale = Vector3.ONE
+	block.rotation = Vector3.ZERO
+	metadata["x"] = final_origin.x
+	metadata["y"] = final_origin.y
+	metadata["z"] = final_origin.z
+	metadata["size_x"] = 1.0
+	metadata["size_y"] = 1.0
+	metadata["size_z"] = 1.0
+	metadata["rot_x"] = 0.0
+	metadata["rot_y"] = 0.0
+	metadata["rot_z"] = 0.0
+	metadata["sculpt_origin_x"] = final_origin.x
+	metadata["sculpt_origin_y"] = final_origin.y
+	metadata["sculpt_origin_z"] = final_origin.z
+	metadata["sculpt_origin_basis"] = [1,0,0,0,1,0,0,0,1]
+	return true
+
+func _deferred_rebuild_sculpture(block_id: String) -> void:
+	var block = get_block_by_id(block_id)
+	if block == null or not block_metadata.has(block):
+		return
+	var meta: Dictionary = block_metadata[block]
+	if str(meta.get("type", "")) != "Sculpture":
+		return
+	var serial := int(block.get_meta("_sculpt_rebuild_serial", 0)) + 1
+	block.set_meta("_sculpt_rebuild_serial", serial)
+	await _rebuild_sculpture_geometry(block, meta, serial)
+	if not is_instance_valid(block) or not block_metadata.has(block):
+		return
+	if int(block.get_meta("_sculpt_rebuild_serial", -1)) != serial:
+		return
+	block_metadata[block] = meta
+	_sync_blocks_to_project()
+
 var _id_counter = 0
 func _generate_unique_id() -> String:
 	_id_counter += 1
@@ -235,6 +720,39 @@ func _generate_unique_id() -> String:
 var entity_clipboard: Dictionary = {}
 # Смещение «гусенички» при повторных вставках модели, чтобы копии не накладывались
 var _entity_paste_offset := 1
+# Буфер скрипта (Copy/Cut/Paste)
+var script_clipboard: Dictionary = {}
+var _script_paste_offset := 1
+# Глубина массовой синхронизации. Пока > 0, промежуточные вызовы
+# _sync_*_to_project() не сериализуют весь мир. Раньше duplicate_entity()
+# на каждый добавленный блок заново собирал ВСЕ блоки сцены — на большой
+# модели это давало квадратичную задержку (Curve «дико лагал»).
+var _bulk_sync_depth := 0
+# Коалесценция синхронизации блоков с ProjectManager: при серии изменений
+# за кадр полный снимок всех блоков собирается ОДИН раз, а не на каждое
+# действие. Иначе добавление объектов на большом мире заметно фризило.
+var _blocks_sync_queued := false
+var _blocks_sync_flush_scheduled := false
+var _component_sync_queued := false
+var _block_material_cache: Dictionary = {}
+
+var blocks_revision := 0
+var entities_revision := 0
+var scripts_revision := 0
+
+func begin_bulk_sync() -> void:
+	_bulk_sync_depth += 1
+
+func end_bulk_sync() -> void:
+	if _bulk_sync_depth > 0:
+		_bulk_sync_depth -= 1
+	if _bulk_sync_depth == 0:
+		_sync_blocks_to_project()
+		_sync_entities_to_project()
+		_sync_scripts_to_project()
+		if _component_sync_queued:
+			_component_sync_queued = false
+			_flush_component_nodes()
 
 # Создаёт новый блок выбранной формы в сцене и добавляет в blocks/metadata.
 func add_block(shape_name: String = "Cube", pos: Vector3 = Vector3.ZERO) -> MeshInstance3D:
@@ -281,7 +799,11 @@ func add_block(shape_name: String = "Cube", pos: Vector3 = Vector3.ZERO) -> Mesh
 		"x": pos.x,
 		"y": pos.y,
 		"z": pos.z,
-		"name": shape_name
+		"name": shape_name,
+		# Anchor tool: new blocks start frozen (no rigid-body simulation).
+		"anchored": true,
+		"can_collide": true,
+		"locked": false
 	}
 	# НАЧАЛЬНЫЙ РАЗМЕР ОСОБЫХ ФОРМ — ЧЕРЕЗ МАСШТАБ.
 	#
@@ -333,14 +855,14 @@ func save_project() -> bool:
 		var pd_now = _project_blocks_in_memory()
 		if not pd_now.is_empty():
 			print("🛑 SAVE BLOCKED: blocks in scene = 0, but project has ",
-					pd_now.size(), " block(s). Файл НЕ перезаписан, чтобы не "
-					+ "уничтожить мир. Если пустой мир действительно нужен — "
-					+ "File -> New Project.")
+					pd_now.size(), " block(s). The file was NOT overwritten to avoid ",
+					"destroying the world. If an empty world is really intended, use ",
+					"File -> New Project.")
 			return false
 		var saved_count := _blocks_in_file()
 		if saved_count > 0:
 			print("🛑 SAVE BLOCKED: blocks in scene = 0, but file has ",
-					saved_count, " block(s). Файл НЕ перезаписан.")
+					saved_count, " block(s). The file was NOT overwritten.")
 			return false
 		# И в памяти, и в файле пусто — сохранять нечего, но и вреда нет.
 
@@ -432,6 +954,7 @@ func update_block_property(block, prop: String, value):
 			return
 	block_metadata[block][prop] = value
 	_apply_properties_to_block(block, block_metadata[block])
+	blocks_revision += 1
 	# СИНХРОНИЗАЦИЮ С ПРОЕКТОМ ЗДЕСЬ НЕ ДЕЛАЕМ.
 	#
 	# Раньше вызывался _sync_blocks_to_project(), который заново собирал
@@ -449,6 +972,30 @@ func get_block_by_id(block_id: String):
 			if str(block.get_meta("id")) == block_id:
 				return block
 	return null
+
+# Team Create: удалить блок по id, не трогая остальной мир.
+func remove_block_by_id(block_id: String) -> bool:
+	var block = get_block_by_id(block_id)
+	if block == null:
+		return false
+	remove_block(block)
+	return true
+
+# Team Create: заменить сущности/скрипты снимком, не пересобирая блоки.
+func apply_entities_and_scripts(entities_data: Array, scripts_data: Array) -> void:
+	entities = []
+	for e in entities_data:
+		if typeof(e) == TYPE_DICTIONARY:
+			entities.append((e as Dictionary).duplicate(true))
+	scripts = []
+	for s in scripts_data:
+		if typeof(s) == TYPE_DICTIONARY:
+			scripts.append((s as Dictionary).duplicate(true))
+	if has_method("_rebuild_light_nodes"):
+		call("_rebuild_light_nodes")
+	_sync_entities_to_project()
+	if project_manager:
+		project_manager.update_scripts(_duplicate_scripts())
 
 # ------------------------------------------------- MisLua: обход дерева
 # Единый контракт для MisLuaAPI.bind_hierarchy(): блоки, Model/Folder,
@@ -542,6 +1089,11 @@ func load_entities_from_data(data: Dictionary):
 			light_count += 1
 	print("📦 load_entities_from_data: ", entities.size(), " entities (",
 			light_count, " lights), keys in data: ", data.keys())
+	# Старые проекты могли сохранить TextLabel/Decal/ClickDetector с
+	# ParentId модели. Такие компоненты «висели» в центре модели; при
+	# загрузке перевешиваем их на реальный блок, чтобы подпись снова
+	# стояла на грани.
+	_normalize_component_parents()
 	_rebuild_light_nodes()
 	# Компоненты Sound/TextLabel/ClickDetector — ноды пересоздаются вместе
 	# со светом, чтобы сцена и при перезагрузке соответствовала данным.
@@ -568,14 +1120,27 @@ func _duplicate_entities() -> Array:
 func add_entity(type: String, name: String = "", parent_id: String = "") -> Dictionary:
 	if type == "Group":
 		type = "Model"
-	var known := ["Model", "Folder", "Light", "Sound", "TextLabel", "ClickDetector"]
+	var known := ["Model", "Folder", "Light", "Sound", "TextLabel", "ClickDetector", "TouchDetector", "Decal", "PhysicsMove", "Weld", "Value"]
 	if not known.has(type):
 		type = "Model"
 	# Компоненты ОБЯЗАНЫ быть прикреплены к объекту (блок/модель)
-	var needs_parent := ["Light", "Sound", "TextLabel", "ClickDetector"]
+	var needs_parent := ["Light", "Sound", "TextLabel", "ClickDetector", "TouchDetector", "Decal", "PhysicsMove", "Weld", "Value"]
 	if needs_parent.has(type) and parent_id == "":
 		print("❌ ", type, " requires a parent object (block/model)")
 		return {}
+	# TextLabel/Decal/ClickDetector позиционируются от ГРАНИ блока. Если
+	# выбран родитель-модель, сразу цепляем к её блоку, иначе компонент
+	# окажется в центре модели вместо поверхности.
+	if _component_needs_block(type):
+		var parent_entity := get_entity(parent_id)
+		if not parent_entity.is_empty():
+			var pt := str(parent_entity.get("Type", ""))
+			if pt == "Model" or pt == "Folder":
+				var member_block := _first_block_in_entity(parent_id)
+				if member_block == "":
+					print("❌ ", type, " cannot be added to an empty model — put a block inside first")
+					return {}
+				parent_id = member_block
 	var e := {
 		"Id": _generate_unique_id(),
 		"Type": type,
@@ -616,7 +1181,8 @@ func add_entity(type: String, name: String = "", parent_id: String = "") -> Dict
 		e["Enabled"] = true
 		# Looped — повторять ли файл по кругу.
 		e["Looped"] = false
-		# Playing — запущен ли прямо сейчас (не сохраняется в проект).
+		# Playing — служебный флаг из старых проектов. В игре звук стартует
+		# автоматически при включённом Enabled, в редакторе молчит.
 		e["Playing"] = false
 	elif type == "TextLabel":
 		# TEXT LABEL: объёмная подпись рядом с объектом.
@@ -633,7 +1199,27 @@ func add_entity(type: String, name: String = "", parent_id: String = "") -> Dict
 		e["Italic"] = false
 		# Offset — отступ от грани (текст и так приподнят на половину глифа)
 		e["Offset"] = 0.02
+		# Rotation — поворот подписи вокруг нормали грани, в градусах.
+		e["Rotation"] = 0.0
+		# Stretch — растянуть подпись на всю ширину грани (по умолчанию нет,
+		# чтобы буквы сохраняли форму и не искажались).
+		e["Stretch"] = false
+		# AutoScale — вписать подпись в грань с сохранением пропорций.
+		e["AutoScale"] = false
 		# Visible — показывать ли подпись
+		e["Visible"] = true
+	elif type == "Decal":
+		# DECAL: картинка из библиотеки MisCreate по ссылке astid:<число>.
+		# Пока AssetId пуст, на грани видна полупрозрачная заглушка.
+		e["AssetId"] = ""
+		e["Face"] = "Front"
+		# Size — доля грани (0.05..1.0). Stretch — растянуть картинку на всю
+		# выбранную область без сохранения пропорций (по умолчанию включено:
+		# декаль должна закрывать грань парта целиком).
+		e["Size"] = 1.0
+		e["Stretch"] = true
+		e["Transparency"] = 0.0
+		e["Offset"] = 0.005
 		e["Visible"] = true
 	elif type == "ClickDetector":
 		# CLICK DETECTOR: посылает сигналы скриптам при клике по объекту.
@@ -645,6 +1231,32 @@ func add_entity(type: String, name: String = "", parent_id: String = "") -> Dict
 		e["WheelClick"] = false
 		# MaxDistance — с какого расстояния клик ещё засчитывается (метры).
 		e["MaxDistance"] = 50.0
+	elif type == "TouchDetector":
+		# TOUCH DETECTOR: помечает блок/модель зоной касания. В отличие от
+		# ClickDetector ничего не перехватывает мышью — нужен только чтобы
+		# Touched(target) / OnTouch срабатывали именно на этой зоне.
+		e["Enabled"] = true
+	elif type == "PhysicsMove":
+		# PHYSICS MOVE: постоянная сила, тянущая блок/модель.
+		# LookVector — направление, Force — сила (Н), Speed — предел скорости.
+		e["LookVector"] = {"x": 0.0, "y": 1.0, "z": 0.0}
+		e["Force"] = 50.0
+		e["Speed"] = 10.0
+		e["Enabled"] = true
+		# UseOwnDirection — тянуть вдоль локальной -Z самого блока
+		# (аналог part.CFrame.LookVector в Roblox).
+		e["UseOwnDirection"] = false
+	elif type == "Weld":
+		# WELD: жёсткая сварка двух блоков. C0 — опорный блок, C1 — тот,
+		# который крепится к C0.
+		e["C0"] = ""
+		e["C1"] = ""
+	elif type == "Value":
+		# VALUE: пользовательское значение компонента. Хранит тип
+		# (Bool/Int/String) и само значение. Меняется из Properties и
+		# из скриптов (script.parent.value.value / .type).
+		e["ValueType"] = "Bool"
+		e["Value"] = false
 	entities.append(e)
 	_sync_entities_to_project()
 	# Синхронизация ноды компонента: свет, звук, подпись и детектор кликов
@@ -658,6 +1270,12 @@ func add_entity(type: String, name: String = "", parent_id: String = "") -> Dict
 			sync_text_node((e as Dictionary).duplicate(true))
 		"ClickDetector":
 			sync_click_node((e as Dictionary).duplicate(true))
+		"Decal":
+			sync_decal_node((e as Dictionary).duplicate(true))
+		"PhysicsMove":
+			sync_physicsmove_node((e as Dictionary).duplicate(true))
+		"Weld":
+			sync_weld_node((e as Dictionary).duplicate(true))
 	return (e as Dictionary).duplicate(true)
 
 func get_entity(entity_id: String) -> Dictionary:
@@ -665,6 +1283,17 @@ func get_entity(entity_id: String) -> Dictionary:
 		if str(e.get("Id", "")) == entity_id:
 			return (e as Dictionary).duplicate(true)
 	return {}
+
+# Сценическая нода компонента по id (TextLabel/Decal/Light/Sound/ClickDetector).
+# Нужна редактору для рамки выделения: компонент — не блок, у него нет
+# записи в block_metadata, но его нода знает свой мировой габарит.
+func get_entity_node(entity_id: String) -> Node3D:
+	var maps: Array = [text_nodes, decal_nodes, light_nodes, sound_nodes, click_nodes]
+	for m in maps:
+		var n = (m as Dictionary).get(entity_id)
+		if n != null and is_instance_valid(n) and n is Node3D:
+			return n as Node3D
+	return null
 
 func rename_entity(entity_id: String, new_name: String):
 	for e in entities:
@@ -746,12 +1375,22 @@ func sync_light_node(entity: Dictionary) -> void:
 	# в лог «Invalid color name» — свет вместо цвета становился чёрным.
 	existing.light_color = MisLuaAPI.parse_color(str(entity.get("Color", "#FFFFFF")))
 	existing.light_energy = float(entity.get("Brightness", 2.0))
+	# МЯГКИЙ СВЕТ КАК В ROBLOX.
+	#
+	# specular = 0 убирает зеркальный блик от источника: именно он рисовал
+	# на потолке яркие ровные круги вокруг ламп. Диффузное пятно остаётся,
+	# но без «глянцевой» точки.
+	existing.light_specular = 0.0
 	var range := float(entity.get("Range", 10.0))
 	if existing is OmniLight3D:
-		(existing as OmniLight3D).omni_range = range
+		var omni := existing as OmniLight3D
+		omni.omni_range = range
+		# Затухание < 1 = плавное рассеивание, без резкой границы пятна.
+		omni.omni_attenuation = 0.5
 	elif existing is SpotLight3D:
 		var spot := existing as SpotLight3D
 		spot.spot_range = range
+		spot.spot_attenuation = 0.5
 		# spot_angle в Godot задаётся в ГРАДУСАХ и является ПОЛУ-углом конуса
 		# (дефолт движка — 45.0). В панели Angle — полный угол (1..89),
 		# поэтому делим ровно на 2 и НЕ переводим в радианы.
@@ -802,38 +1441,20 @@ func sync_light_node(entity: Dictionary) -> void:
 
 # «Лампочка»-маркер источника: маленький самосветящийся шарик (виден в воздухе)
 func _update_light_bulb(node: Node3D, col: Color):
+	# Видимой «лампочки» в редакторе больше нет: свет показывает только
+	# gizmo направления, а не светящийся шар. Старые Bulb удаляем.
 	if node == null or not is_instance_valid(node):
 		return
-	var bulb: MeshInstance3D = node.get_node_or_null("Bulb") as MeshInstance3D
-	if bulb == null:
-		bulb = MeshInstance3D.new()
-		bulb.name = "Bulb"
-		var mesh := SphereMesh.new()
-		mesh.radius = 0.16
-		mesh.height = 0.32
-		var mat := StandardMaterial3D.new()
-		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		mat.albedo_color = col
-		mat.emission_enabled = true
-		mat.emission = col
-		mat.emission_energy_multiplier = 2.0
-		mesh.material = mat
-		bulb.mesh = mesh
-		bulb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		node.add_child(bulb)
-		return
-	# БАЛЛОН УЖЕ ЕСТЬ — обновляем ЦВЕТ.
-	#
-	# ЗАЩИТА ОТ КРАША: bulb.mesh может быть null (например, узел пришёл из
-	# сохранения без меша, или материал не назначен). Прямое обращение
-	# `bulb.mesh.material` на null валило ДВИЖОК целиком — приложение
-	# «вылетало пулей» при загрузке мира с источником света.
-	if bulb.mesh == null:
-		return
-	var mat2 := bulb.mesh.surface_get_material(0) as StandardMaterial3D
-	if mat2 != null:
-		mat2.albedo_color = col
-		mat2.emission = col
+	# Удаляем ЛЮБЫЕ визуальные меши-маркеры, оставшиеся от старых версий.
+	# Раньше шар назывался "Bulb", но в промежуточных сборках имя могло
+	# отличаться ("LightBulb", "BulbMesh"). Внутри ноды света пользовательских
+	# блоков нет — там живут только служебные маркеры, поэтому чистим все
+	# MeshInstance3D-дети, а не только узел с конкретным именем.
+	for child in node.get_children():
+		if child is MeshInstance3D:
+			child.queue_free()
+		elif child is Node3D and (child.name == "Bulb" or child.name == "LightBulb"):
+			child.queue_free()
 
 # Смещение источника на грань блока: локальный вектор от центра до грани,
 # в которую светит луч (dir_local — направление в локальных осях блока)
@@ -956,6 +1577,8 @@ func _remove_component_entity(eid: String, etype: String) -> void:
 			d = text_nodes
 		"ClickDetector":
 			d = click_nodes
+		"Decal":
+			d = decal_nodes
 		_:
 			return
 	if d.has(eid):
@@ -981,6 +1604,11 @@ func _rebuild_component_nodes() -> void:
 		if cn != null and is_instance_valid(cn):
 			cn.queue_free()
 	click_nodes.clear()
+	for eid in decal_nodes:
+		var dn: Node = decal_nodes[eid]
+		if dn != null and is_instance_valid(dn):
+			dn.queue_free()
+	decal_nodes.clear()
 	for e in entities:
 		match str(e.get("Type", "")):
 			"Sound":
@@ -989,18 +1617,63 @@ func _rebuild_component_nodes() -> void:
 				sync_text_node(e)
 			"ClickDetector":
 				sync_click_node(e)
+			"Decal":
+				sync_decal_node(e)
+			"PhysicsMove":
+				sync_physicsmove_node(e)
+			"Weld":
+				sync_weld_node(e)
 
 # Синхронизирует ноды компонентов с текущими данными сущностей. Вызывается
 # после массовых операций (дублирование блоков/моделей, вставка из буфера).
 func _sync_component_nodes() -> void:
+	if _bulk_sync_depth > 0:
+		_component_sync_queued = true
+		return
+	_flush_component_nodes()
+
+func _flush_component_nodes() -> void:
 	for e in entities:
 		match str(e.get("Type", "")):
+			"Light":
+				sync_light_node(e)
 			"Sound":
 				sync_sound_node(e)
 			"TextLabel":
 				sync_text_node(e)
 			"ClickDetector":
 				sync_click_node(e)
+			"Decal":
+				sync_decal_node(e)
+			"PhysicsMove":
+				sync_physicsmove_node(e)
+			"Weld":
+				sync_weld_node(e)
+
+func _flush_component_nodes_chunked() -> void:
+	var non_light := 0
+	for e in entities:
+		var kind := str(e.get("Type", ""))
+		if kind == "Light":
+			sync_light_node(e)
+			await get_tree().process_frame
+			continue
+		match kind:
+			"Sound":
+				sync_sound_node(e)
+			"TextLabel":
+				sync_text_node(e)
+			"ClickDetector":
+				sync_click_node(e)
+			"Decal":
+				sync_decal_node(e)
+			"PhysicsMove":
+				sync_physicsmove_node(e)
+			"Weld":
+				sync_weld_node(e)
+		non_light += 1
+		if non_light % MODEL_COMPONENT_CHUNK == 0:
+			await get_tree().process_frame
 
 # Создаёт/обновляет ноду Sound. Звук привязан к блоку-родителю и следует за ним.
 func sync_sound_node(entity: Dictionary) -> void:
@@ -1020,8 +1693,37 @@ func sync_sound_node(entity: Dictionary) -> void:
 	if project_manager != null and project_manager.has_method("get_project_path"):
 		pp = str(project_manager.get_project_path())
 	existing.project_path = pp
+	# В редакторе звук молчит: это игровой компонент, а не превью.
+	existing.editor_mode = true
 	_attach_component_to_parent(existing, entity)
 	existing.apply(entity)
+
+# Живой пересчёт размеров компонентов, привязанных к блоку. Вызывается
+# инструментом Resize на каждом кадре драга, чтобы AutoScale/Stretch
+# применялись к НОВОМУ размеру блока, а не к размеру на момент загрузки.
+func refresh_component_fit_for_block(block_id: String) -> void:
+	if block_id.is_empty():
+		return
+	var owner: Node = get_block_by_id(block_id)
+	if not (owner is MeshInstance3D):
+		return
+	var mesh_owner := owner as MeshInstance3D
+	var world_size: Vector3 = mesh_owner.get_aabb().size * mesh_owner.scale
+	for e in entities:
+		if str(e.get("ParentId", "")) != block_id:
+			continue
+		var eid := str(e.get("Id", ""))
+		var etype := str(e.get("Type", ""))
+		if etype == "TextLabel" and text_nodes.has(eid):
+			var tn = text_nodes[eid]
+			if tn != null and is_instance_valid(tn) and tn.has_method("set_block_size"):
+				tn.set_block_size(world_size)
+				if tn.has_method("apply"):
+					tn.apply(e)
+		elif etype == "Decal" and decal_nodes.has(eid):
+			var dn = decal_nodes[eid]
+			if dn != null and is_instance_valid(dn) and dn.has_method("set_block_size"):
+				dn.set_block_size(world_size)
 
 # Создаёт/обновляет ноду TextLabel. Подпись висит у грани блока-родителя.
 func sync_text_node(entity: Dictionary) -> void:
@@ -1042,13 +1744,60 @@ func sync_text_node(entity: Dictionary) -> void:
 		var half := Vector3(0.5, 0.5, 0.5)
 		var block_size := owner.scale
 		if owner is MeshInstance3D:
+			# Локальный габарит: нода — ребёнок блока и наследует его scale.
 			var aabb := (owner as MeshInstance3D).get_aabb()
-			half = aabb.size * owner.scale * 0.5
+			half = aabb.size * 0.5
+			# Подписи нужен РЕАЛЬНЫЙ мировой размер грани: компенсация
+			# неравномерного масштаба возвращает глифам натуральный размер,
+			# поэтому autoscale/stretch считаются от мировых габаритов.
 			block_size = aabb.size * owner.scale
 		existing.set_parent_half(half)
 		if existing.has_method("set_block_size"):
 			existing.set_block_size(block_size)
+	if existing.has_method("set_editor_mode"):
+		existing.set_editor_mode(true)
 	existing.apply(entity)
+
+# Создаёт/обновляет ноду Decal. Картинка висит у грани блока-родителя.
+func sync_decal_node(entity: Dictionary) -> void:
+	if str(entity.get("Type", "")) != "Decal":
+		return
+	if parent == null or not is_instance_valid(parent):
+		return
+	var eid := str(entity.get("Id", ""))
+	var existing: Node = decal_nodes.get(eid)
+	if existing == null or not is_instance_valid(existing):
+		existing = DecalNodeScript.new()
+		existing.name = "Decal_" + eid
+		decal_nodes[eid] = existing
+	_attach_component_to_parent(existing, entity)
+	var owner: Node3D = get_block_by_id(str(entity.get("ParentId", ""))) as Node3D
+	if owner != null and is_instance_valid(owner):
+		var half := Vector3(0.5, 0.5, 0.5)
+		var block_size := owner.scale
+		if owner is MeshInstance3D:
+			# Полуразмер для позиции — локальный (нода-ребёнок наследует
+			# scale блока). А размер грани передаётся МИРОВЫМ: DecalNode
+			# компенсирует масштаб родителя, как TextLabel. Раньше сюда шёл
+			# локальный AABB, и в плейтесте (где передаётся мировой) декаль
+			# масштабировалась дважды — растягивалась на километры.
+			var aabb := (owner as MeshInstance3D).get_aabb()
+			half = aabb.size * 0.5
+			block_size = aabb.size * owner.scale.abs()
+		existing.set_parent_half(half)
+		if existing.has_method("set_block_size"):
+			existing.set_block_size(block_size)
+	if existing.has_method("set_editor_mode"):
+		existing.set_editor_mode(true)
+	existing.apply(entity)
+
+# PhysicsMove/Weld — игровые компоненты. В редакторе блоки статичны, поэтому
+# ноды не создаются: настройки хранятся в сущности и попадут в мир при Play.
+func sync_physicsmove_node(_entity: Dictionary) -> void:
+	pass
+
+func sync_weld_node(_entity: Dictionary) -> void:
+	pass
 
 # Создаёт/обновляет ноду ClickDetector. В редакторе детектор «спит», чтобы
 # не перехватывать клики выделения (работает только в игровом режиме).
@@ -1068,6 +1817,7 @@ func sync_click_node(entity: Dictionary) -> void:
 	existing.apply(entity)
 	if existing.has_method("set_editor_mode"):
 		existing.set_editor_mode(true)
+
 
 # Общая привязка ноды компонента к родителю: блок (тогда нода ребёнок блока,
 # позиция локальная) или мир (позиция по якорю — как у света).
@@ -1121,6 +1871,88 @@ func update_click_property(entity_id: String, prop: String, value) -> bool:
 			return true
 	return false
 
+func update_decal_property(entity_id: String, prop: String, value) -> bool:
+	for i in entities.size():
+		if str(entities[i].get("Id", "")) == entity_id:
+			if str(entities[i].get("Type", "")) != "Decal":
+				return false
+			entities[i][prop] = value
+			sync_decal_node(entities[i])
+			_sync_entities_to_project()
+			return true
+	return false
+
+func update_physicsmove_property(entity_id: String, prop: String, value) -> bool:
+	for i in entities.size():
+		if str(entities[i].get("Id", "")) == entity_id:
+			if str(entities[i].get("Type", "")) != "PhysicsMove":
+				return false
+			entities[i][prop] = value
+			sync_physicsmove_node(entities[i])
+			_sync_entities_to_project()
+			return true
+	return false
+
+func update_weld_property(entity_id: String, prop: String, value) -> bool:
+	for i in entities.size():
+		if str(entities[i].get("Id", "")) == entity_id:
+			if str(entities[i].get("Type", "")) != "Weld":
+				return false
+			entities[i][prop] = value
+			sync_weld_node(entities[i])
+			_sync_entities_to_project()
+			return true
+	return false
+
+# Value: тип и значение. Смена типа конвертирует текущее значение,
+# чтобы Bool→Int→String не теряли данные.
+func update_value_property(entity_id: String, prop: String, value) -> bool:
+	for i in entities.size():
+		if str(entities[i].get("Id", "")) == entity_id:
+			if str(entities[i].get("Type", "")) != "Value":
+				return false
+			if prop == "ValueType":
+				var t := _normalize_value_type(str(value))
+				entities[i]["ValueType"] = t
+				entities[i]["Value"] = _coerce_value(t, entities[i].get("Value"))
+			elif prop == "Value":
+				var t2 := _normalize_value_type(str(entities[i].get("ValueType", "Bool")))
+				entities[i]["Value"] = _coerce_value(t2, value)
+			else:
+				entities[i][prop] = value
+			_sync_entities_to_project()
+			return true
+	return false
+
+static func _normalize_value_type(t: String) -> String:
+	var s := t.strip_edges().capitalize()
+	if s == "Int" or s == "Integer" or s == "Number":
+		return "Int"
+	if s == "String" or s == "Text":
+		return "String"
+	return "Bool"
+
+static func _coerce_value(t: String, value):
+	match t:
+		"Int":
+			if typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT:
+				return int(value)
+			if typeof(value) == TYPE_BOOL:
+				return 1 if value else 0
+			var s := str(value).strip_edges()
+			return int(s) if s.is_valid_int() else 0
+		"String":
+			if typeof(value) == TYPE_BOOL:
+				return "true" if value else "false"
+			return str(value)
+		_:
+			if typeof(value) == TYPE_BOOL:
+				return value
+			if typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT:
+				return float(value) != 0.0
+			var ls := str(value).strip_edges().to_lower()
+			return ls in ["true", "1", "yes", "on"]
+
 # id Sound-сущности, прикреплённой к объекту (для скриптов: script.parent.sound)
 func get_sound_entity_for_parent(parent_id: String) -> String:
 	for e in entities:
@@ -1142,6 +1974,24 @@ func get_click_entity_for_parent(parent_id: String) -> String:
 			return str(e.get("Id", ""))
 	return ""
 
+func get_physicsmove_entity_for_parent(parent_id: String) -> String:
+	for e in entities:
+		if str(e.get("Type", "")) == "PhysicsMove" and str(e.get("ParentId", "")) == parent_id:
+			return str(e.get("Id", ""))
+	return ""
+
+func get_weld_entity_for_parent(parent_id: String) -> String:
+	for e in entities:
+		if str(e.get("Type", "")) == "Weld" and str(e.get("ParentId", "")) == parent_id:
+			return str(e.get("Id", ""))
+	return ""
+
+func get_value_entity_for_parent(parent_id: String) -> String:
+	for e in entities:
+		if str(e.get("Type", "")) == "Value" and str(e.get("ParentId", "")) == parent_id:
+			return str(e.get("Id", ""))
+	return ""
+
 # --- управление воспроизведением звука (для скриптов и панели свойств) ---
 
 func sound_play(entity_id: String) -> bool:
@@ -1151,6 +2001,16 @@ func sound_play(entity_id: String) -> bool:
 	if n == null or not is_instance_valid(n):
 		return false
 	n.play_once()
+	return true
+
+func sound_preview(entity_id: String) -> bool:
+	# Play в панели свойств — только прослушивание в редакторе.
+	if not sound_nodes.has(entity_id):
+		return false
+	var n: Node = sound_nodes[entity_id]
+	if n == null or not is_instance_valid(n):
+		return false
+	n.preview()
 	return true
 
 func sound_stop(entity_id: String) -> bool:
@@ -1220,19 +2080,46 @@ func get_light_entity_for_parent(parent_id: String) -> String:
 # вложенным блокам (блок может быть родителем другого блока — блок-в-блоке).
 func get_entity_member_ids(entity_id: String) -> Array:
 	var out: Array = []
+	if entity_id == "":
+		return out
+	var child_blocks: Dictionary = {}
+	for b in blocks:
+		if not is_instance_valid(b) or not b.has_meta("id") or not b.has_meta("parent_id"):
+			continue
+		var pid := str(b.get_meta("parent_id"))
+		if pid == "":
+			continue
+		var bid := str(b.get_meta("id"))
+		if child_blocks.has(pid):
+			(child_blocks[pid] as Array).append(bid)
+		else:
+			child_blocks[pid] = [bid]
+	var child_entities: Dictionary = {}
+	for e in entities:
+		var epid := str(e.get("ParentId", ""))
+		if epid == "":
+			continue
+		var eid := str(e.get("Id", ""))
+		if eid == "":
+			continue
+		if child_entities.has(epid):
+			(child_entities[epid] as Array).append(eid)
+		else:
+			child_entities[epid] = [eid]
 	var stack: Array = [entity_id]
+	var seen: Dictionary = {}
 	while not stack.is_empty():
 		var cur := str(stack.pop_back())
-		for b in blocks:
-			if is_instance_valid(b) and b.has_meta("id") and b.has_meta("parent_id"):
-				if str(b.get_meta("parent_id")) == cur:
-					var bid := str(b.get_meta("id"))
-					out.append(bid)
-					# Блок-родитель: его блоки-дети тоже члены модели
-					stack.append(bid)
-		for e in entities:
-			if str(e.get("ParentId", "")) == cur:
-				stack.append(str(e.get("Id", "")))
+		if seen.has(cur):
+			continue
+		seen[cur] = true
+		if child_blocks.has(cur):
+			for bid in child_blocks[cur]:
+				out.append(bid)
+				stack.append(bid)
+		if child_entities.has(cur):
+			for eid in child_entities[cur]:
+				stack.append(eid)
 	return out
 
 # ==================== PrimaryPart ====================
@@ -1252,7 +2139,7 @@ func set_primary_part(entity_id: String, block_id: String) -> bool:
 		if block_id != "":
 			var members := get_entity_member_ids(entity_id)
 			if not members.has(block_id):
-				print("❌ PrimaryPart: блок ", block_id, " не входит в модель ", entity_id)
+				print("❌ PrimaryPart: block ", block_id, " is not part of model ", entity_id)
 				return false
 		entities[i]["PrimaryPart"] = block_id
 		_sync_entities_to_project()
@@ -1465,6 +2352,30 @@ func rotate_entity(entity_id: String, axis: Vector3, angle_rad: float,
 func _vec_is_finite(v: Vector3) -> bool:
 	return is_finite(v.x) and is_finite(v.y) and is_finite(v.z)
 
+
+# Поворот ОДНОГО блока вокруг вертикальной оси на точке pivot.
+# Используется Curve Maker: копия поворачивается как твёрдое тело вокруг
+# боковой грани оригинала, поэтому соседние копии стыкуются.
+func rotate_block_around_pivot(block_id: String, pivot: Vector3, angle_rad: float,
+		axis: Vector3 = Vector3.UP) -> void:
+	if is_nan(angle_rad) or is_inf(angle_rad):
+		return
+	if absf(angle_rad) < 0.0001:
+		return
+	var b = get_block_by_id(block_id)
+	if b == null or not is_instance_valid(b):
+		return
+	var gt: Transform3D = b.global_transform
+	if not _vec_is_finite(gt.origin):
+		return
+	var basis := Basis(axis.normalized(), angle_rad)
+	var new_origin: Vector3 = pivot + basis * (gt.origin - pivot)
+	if not _vec_is_finite(new_origin):
+		return
+	b.global_transform = Transform3D(basis * gt.basis, new_origin)
+	# Позиция/поворот для сохранения проекта и Undo берутся из трансформа.
+	save_block_to_json(b)
+
 # Центр вращения по СНИМКУ начальных позиций (from_pos), а не по сцене.
 #
 # Это избавляет от обратной связи: если считать центр по текущим
@@ -1538,6 +2449,19 @@ func get_root_entity_id(target_id: String) -> String:
 		cur = parent
 	return ""
 
+# Ближайшая модель/группа вверх по дереву. В отличие от get_root_entity_id
+# не уходит к самой внешней модели: для блока внутри вложенной модели
+# возвращает именно вложенную, а не весь внешний assembly.
+func get_nearest_entity_id(target_id: String) -> String:
+	var cur := str(target_id)
+	var seen := {}
+	while cur != "" and not seen.has(cur):
+		if _is_entity_id(cur):
+			return cur
+		seen[cur] = true
+		cur = _parent_of(cur)
+	return ""
+
 func _parent_of(id: String) -> String:
 	for b in blocks:
 		if is_instance_valid(b) and b.has_meta("id") and str(b.get_meta("id")) == id:
@@ -1580,7 +2504,34 @@ func set_parent(target_id: String, parent_id: String, target_type: String = "") 
 	if target_type == "" or target_type == "entity":
 		for e in entities:
 			if str(e.get("Id", "")) == target_id:
-				e["ParentId"] = parent_id
+				var resolved_parent := parent_id
+				# КОМПОНЕНТЫ, ПРИВЯЗАННЫЕ К ГРАНИ, НЕ МОГУТ ЖИТЬ ПРЯМО В МОДЕЛИ.
+				#
+				# TextLabel/Decal/ClickDetector считают позицию от грани
+				# блока-родителя. Раньше им разрешалось переехать в Model:
+				# ParentId становился id модели, get_block_by_id() возвращал
+				# null, и нода падала в центр модели (или в начало мира) —
+				# выглядело как «подпись уехала куда-то в другое место».
+				#
+				# Теперь при перетаскивании в Model/Folder компонент остаётся
+				# на своём блоке, если этот блок уже внутри модели. Если
+				# компонент тянут в модель снаружи — цепляем его к PrimaryPart
+				# или первому блоку модели.
+				var new_parent_entity := get_entity(resolved_parent)
+				if not new_parent_entity.is_empty() and _component_needs_block(str(e.get("Type", ""))):
+					var new_parent_type := str(new_parent_entity.get("Type", ""))
+					if new_parent_type == "Model" or new_parent_type == "Folder":
+						var current_parent := str(e.get("ParentId", ""))
+						if current_parent != "" and get_block_by_id(current_parent) != null \
+								and _is_inside_entity(current_parent, resolved_parent):
+							resolved_parent = current_parent
+						else:
+							var member_block := _first_block_in_entity(resolved_parent)
+							if member_block == "":
+								print("❌ ", e.get("Type", ""), " cannot be placed in an empty model")
+								return false
+							resolved_parent = member_block
+				e["ParentId"] = resolved_parent
 				_sync_entities_to_project()
 				# Компонент переносится на новый объект — сразу пересоздаём его
 				# ноду (позиция/луч/подпись зависят от родителя).
@@ -1593,10 +2544,92 @@ func set_parent(target_id: String, parent_id: String, target_type: String = "") 
 						sync_text_node(e)
 					"ClickDetector":
 						sync_click_node(e)
+					"Decal":
+						sync_decal_node(e)
+					"PhysicsMove":
+						sync_physicsmove_node(e)
+					"Weld":
+						sync_weld_node(e)
 				return true
 	return false
 
+# Компоненты, которым для позиции нужна ГРАНЬ блока, а не центр модели.
+func _component_needs_block(entity_type: String) -> bool:
+	return entity_type in ["TextLabel", "Decal", "ClickDetector"]
+
+# Лежит ли блок/сущность внутри указанной сущности (по цепочке ParentId).
+func _is_inside_entity(node_id: String, entity_id: String) -> bool:
+	if node_id == "" or entity_id == "":
+		return false
+	var cur := node_id
+	var guard := 0
+	while cur != "" and guard < 10000:
+		guard += 1
+		if cur == entity_id:
+			return true
+		var b = get_block_by_id(cur)
+		if b != null and b.has_meta("parent_id"):
+			cur = str(b.get_meta("parent_id"))
+			continue
+		var e := get_entity(cur)
+		if e.is_empty():
+			return false
+		cur = str(e.get("ParentId", ""))
+	return false
+
+# Первый подходящий блок модели: PrimaryPart, иначе первый блок-член.
+func _first_block_in_entity(entity_id: String) -> String:
+	var primary := get_primary_part(entity_id)
+	if primary != "":
+		return primary
+	var members := get_entity_member_ids(entity_id)
+	for m in members:
+		var mid := str(m)
+		if get_block_by_id(mid) != null:
+			return mid
+	return ""
+
+# Чинит старые проекты: компонент, привязанный к Model/Folder (или к
+# другому компоненту), перевешивается на ближайший реальный блок.
+func _normalize_component_parents() -> void:
+	var fixed := 0
+	for e in entities:
+		if not _component_needs_block(str(e.get("Type", ""))):
+			continue
+		var pid := str(e.get("ParentId", ""))
+		if pid == "" or get_block_by_id(pid) != null:
+			continue
+		var target := _resolve_block_parent_for(pid)
+		if target != "":
+			e["ParentId"] = target
+			fixed += 1
+	if fixed > 0:
+		print("🔧 Repaired ", fixed, " component parent(s) pointing at a model")
+		_sync_entities_to_project()
+
+func _resolve_block_parent_for(parent_id: String) -> String:
+	var cur := parent_id
+	var guard := 0
+	while cur != "" and guard < 10000:
+		guard += 1
+		if get_block_by_id(cur) != null:
+			return cur
+		var ent := get_entity(cur)
+		if ent.is_empty():
+			return ""
+		var t := str(ent.get("Type", ""))
+		if t == "Model" or t == "Folder":
+			var mb := _first_block_in_entity(cur)
+			if mb != "":
+				return mb
+		cur = str(ent.get("ParentId", ""))
+	return ""
+
 func _sync_entities_to_project():
+	entities_revision += 1
+	# Массовая операция сама вызовет синхронизацию один раз в конце.
+	if _bulk_sync_depth > 0:
+		return
 	# Пишем сущности в память проекта.
 	#
 	# СПОСОБ 1: update_entities() у ProjectManager — если он есть.
@@ -1634,7 +2667,15 @@ func get_direct_entity_member_ids(entity_id: String) -> Array:
 # новые id и родителя-копию; вложенные модели копируются и перевешиваются.
 # Иерархия блок-в-блоке сохраняется (ребёнок копии = ребёнок копии родителя).
 # Возвращает id новой сущности ("" — если исходной нет).
-func duplicate_entity(entity_id: String) -> String:
+func duplicate_entity(entity_id: String, top_level: bool = false) -> String:
+	# Массовая операция: синхронизируем проект один раз после всех копий,
+	# а не после каждого блока (иначе Curve растёт и лагает квадратично).
+	begin_bulk_sync()
+	var result := _duplicate_entity_impl(entity_id, top_level)
+	end_bulk_sync()
+	return result
+
+func _duplicate_entity_impl(entity_id: String, top_level: bool = false) -> String:
 	var src: Dictionary = {}
 	for e in entities:
 		if str(e.get("Id", "")) == entity_id:
@@ -1648,8 +2689,11 @@ func duplicate_entity(entity_id: String) -> String:
 	entities.append({
 		"Id": new_id,
 		"Type": etype,
-		"Name": ename + " Copy",
-		"ParentId": str(src.get("ParentId", ""))
+		"Name": ename,
+		# Curve строит копии моделей на верхнем уровне, чтобы они не
+		# оказывались внутри чужой модели. Обычное копирование сохраняет
+		# исходного родителя.
+		"ParentId": "" if top_level else str(src.get("ParentId", ""))
 	})
 	# Копия свойств компонентов (Sound/TextLabel/ClickDetector), иначе у копии
 	# обнулялись бы Path/Volume/Range и т.п. PrimaryPart не переносим — он
@@ -1724,7 +2768,7 @@ func duplicate_entity(entity_id: String) -> String:
 			scripts.append(sc)
 		# Компоненты блока (Light/Sound/TextLabel/ClickDetector) тоже в копию
 		for e in entity_snapshot:
-			if not ["Light", "Sound", "TextLabel", "ClickDetector"].has(
+			if not ["Light", "Sound", "TextLabel", "ClickDetector", "TouchDetector", "Decal", "PhysicsMove", "Weld", "Value"].has(
 					str(e.get("Type", ""))):
 				continue
 			if str(e.get("ParentId", "")) != str(old_bid):
@@ -1750,19 +2794,35 @@ func _serialize_entity(e: Dictionary) -> Dictionary:
 		"Name": str(e.get("Name", "Model")),
 		"ParentId": str(e.get("ParentId", "")),
 		"blocks": [],
-		"nested": []
+		"nested": [],
+		"scripts": []
 	}
 	# Полная копия записи: свойства компонентов (Sound/TextLabel/ClickDetector)
 	# при Ctrl+C/Ctrl+V восстанавливаются вместе с сущностью.
 	out["entity"] = (e as Dictionary).duplicate(true)
 	var eid := str(e.get("Id", ""))
+	var member_set := {eid: true}
 	for bid in get_direct_entity_member_ids(eid):
+		member_set[str(bid)] = true
 		var b = get_block_by_id(bid)
 		if b == null or not block_metadata.has(b):
 			continue
 		out["blocks"].append(block_metadata[b].duplicate(true))
+	# Скрипты, прикреплённые к самой сущности или её прямым блокам.
+	for s in scripts:
+		if typeof(s) != TYPE_DICTIONARY:
+			continue
+		var spid := str(s.get("ParentId", ""))
+		if member_set.has(spid):
+			out["scripts"].append((s as Dictionary).duplicate(true))
+	# Вложенные сущности + компоненты, прикреплённые НЕ к модели, а к её
+	# блокам (Weld/Light/Sound/Decal/...). Без этого компоненты блока
+	# терялись при копировании модели и при экспорте в .mbmodel.
 	for e2 in entities:
-		if str(e2.get("Id", "")) != eid and str(e2.get("ParentId", "")) == eid:
+		if str(e2.get("Id", "")) == eid:
+			continue
+		var pid := str(e2.get("ParentId", ""))
+		if pid == eid or member_set.has(pid):
 			out["nested"].append(_serialize_entity(e2))
 	return out
 
@@ -1777,65 +2837,541 @@ func copy_entity_to_clipboard(entity_id: String) -> bool:
 func has_entity_clipboard() -> bool:
 	return not entity_clipboard.is_empty()
 
-# Вставка модели из буфера: новая сущность со свежими id.
-func paste_entity_from_clipboard() -> String:
+# true, если в буфере лежит компонент блока (TextLabel/Decal/...), а не
+# модель. Таким компонентам при вставке нужен блок-получатель: иначе они
+# возвращаются на прежнюю грань, и вторая подпись просто не видна.
+func is_component_clipboard() -> bool:
+	if entity_clipboard.is_empty():
+		return false
+	return _component_needs_block(str(entity_clipboard.get("Type", "")))
+
+# Вставка модели/компонента из буфера: новая сущность со свежими id.
+# target_block_id — блок, на который нужно повесить компонент. Для модели
+# параметр игнорируется (родитель берётся из сериализованного дерева).
+func paste_entity_from_clipboard(target_block_id: String = "") -> String:
 	if entity_clipboard.is_empty():
 		return ""
-	var new_id := _deserialize_entity(entity_clipboard)
+	var data: Dictionary = entity_clipboard
+	var parent_arg := ""
+	var is_component := _component_needs_block(str(data.get("Type", "")))
+	if is_component:
+		var old_parent := str(data.get("ParentId", ""))
+		parent_arg = target_block_id
+		# Тот же блок (или блок не выбран) — чуть отодвигаем копию от грани,
+		# иначе новая подпись/декаль полностью перекрывает оригинал и
+		# выглядит так, будто вставка ничего не создала.
+		if parent_arg == "" or parent_arg == old_parent:
+			data = data.duplicate(true)
+			var extra: Dictionary = data.get("entity", {})
+			var offset := float(extra.get("Offset", 0.02))
+			offset += 0.08 * float(_entity_paste_offset)
+			extra["Offset"] = offset
+			data["entity"] = extra
+			if data.has("Offset"):
+				data["Offset"] = offset
+	begin_bulk_sync()
+	var new_id := _deserialize_entity(data, parent_arg)
+	end_bulk_sync()
 	if new_id != "":
 		_entity_paste_offset += 1
 	return new_id
 
-func _deserialize_entity(data: Dictionary, parent_id: String = "") -> String:
-	var new_id := _generate_unique_id()
-	var src_id := str(data.get("Id", ""))
+# Предварительно назначает новые id ВСЕМ сущностям и блокам поддерева.
+# Это нужно, чтобы ссылки (Weld.C0/C1, PrimaryPart) работали даже когда они
+# указывают на объект из соседней ветки — например, Weld у корня модели
+# соединяет блоки вложенной модели. Без общего прохода такие id ещё не были
+# бы известны на момент восстановления свойств и ссылка обнулялась.
+func _assign_serialized_ids(data: Dictionary, mapped: Dictionary) -> void:
+	var old_eid := str(data.get("Id", ""))
+	if old_eid != "" and not mapped.has(old_eid):
+		mapped[old_eid] = _generate_unique_id()
+	for meta in data.get("blocks", []):
+		if typeof(meta) != TYPE_DICTIONARY:
+			continue
+		var old_bid := str((meta as Dictionary).get("id", ""))
+		if old_bid != "" and not mapped.has(old_bid):
+			mapped[old_bid] = _generate_unique_id()
+	for ndata in data.get("nested", []):
+		if typeof(ndata) == TYPE_DICTIONARY:
+			_assign_serialized_ids(ndata, mapped)
+
+func _deserialize_entity(data: Dictionary, parent_id: String = "",
+		base_offset: Vector3 = Vector3.ZERO, id_map: Dictionary = {}) -> String:
+	# id_map хранит СТАРЫЕ id -> НОВЫЕ id для сущностей и блоков. Он нужен,
+	# чтобы Weld.C0/C1, PrimaryPart и компоненты блоков после вставки
+	# указывали на копии, а не на удалённые/чужие объекты.
+	var mapped: Dictionary = id_map
+	# Корневой вызов: сначала сопоставляем id всего поддерева, чтобы ссылки
+	# на блоки вложенных моделей тоже восстановились.
+	if mapped.is_empty():
+		_assign_serialized_ids(data, mapped)
+	var old_eid := str(data.get("Id", ""))
+	var new_id := str(mapped.get(old_eid, ""))
+	if new_id == "":
+		new_id = _generate_unique_id()
+		mapped[old_eid] = new_id
+	var resolved_parent := parent_id
+	if resolved_parent == "":
+		var old_parent := str(data.get("ParentId", ""))
+		resolved_parent = str(mapped[old_parent]) if mapped.has(old_parent) else old_parent
 	entities.append({
 		"Id": new_id,
 		"Type": str(data.get("Type", "Model")),
 		"Name": str(data.get("Name", "Model")),
-		"ParentId": parent_id if parent_id != "" else str(data.get("ParentId", ""))
+		"ParentId": resolved_parent
 	})
-	# Восстанавливаем свойства компонентов из полной копии записи
-	# (Sound/TextLabel/ClickDetector, а также PrimaryPart-настройки модели
-	# исключаем — их id не переносятся).
-	var src_extra: Variant = data.get("entity", {})
-	if typeof(src_extra) == TYPE_DICTIONARY:
-		for k in src_extra.keys():
-			if k == "Id" or k == "Type" or k == "Name" or k == "ParentId" or k == "PrimaryPart":
-				continue
-			entities.back()[k] = src_extra[k]
-	# Блоки: сначала сопоставляем старые id -> новые (сохраняем блок-в-блок)
+	# Блоки: id уже назначены общим проходом (сохраняем блок-в-блок).
 	var blocks_arr: Array = data.get("blocks", [])
-	var id_map := {}
 	for meta in blocks_arr:
 		if typeof(meta) != TYPE_DICTIONARY:
 			continue
-		id_map[str(meta.get("id", ""))] = _generate_unique_id()
+		var old_bid := str((meta as Dictionary).get("id", ""))
+		if not mapped.has(old_bid):
+			mapped[old_bid] = _generate_unique_id()
 	for meta in blocks_arr:
 		if typeof(meta) != TYPE_DICTIONARY:
 			continue
 		var m: Dictionary = (meta as Dictionary).duplicate(true)
 		var old_parent := str(m.get("parent_id", ""))
-		m["id"] = id_map[str(meta.get("id", ""))]
+		m["id"] = mapped[str(meta.get("id", ""))]
 		# Копия смещается от оригинала («гусеничка» — каждая вставка дальше)
 		var off_e = 1.0 * _entity_paste_offset
-		m["x"] = float(m.get("x", 0.0)) + off_e
-		m["z"] = float(m.get("z", 0.0)) + off_e
-		if old_parent == src_id:
+		m["x"] = float(m.get("x", 0.0)) + off_e + base_offset.x
+		m["y"] = float(m.get("y", 0.0)) + base_offset.y
+		m["z"] = float(m.get("z", 0.0)) + off_e + base_offset.z
+		if old_parent == old_eid:
 			m["parent_id"] = new_id
-		elif id_map.has(old_parent):
-			m["parent_id"] = id_map[old_parent]
+		elif mapped.has(old_parent):
+			m["parent_id"] = str(mapped[old_parent])
 		else:
 			m["parent_id"] = ""
 		add_block_from_metadata(m)
-	# Вложенные сущности — копия с новым родителем
+	# Скрипты сущности/блоков из сериализованного поддерева.
+	# При дублировании/вставке модели скрипты должны копироваться вместе с ней.
+	var scripts_arr: Array = data.get("scripts", [])
+	for s in scripts_arr:
+		if typeof(s) != TYPE_DICTIONARY:
+			continue
+		var sc: Dictionary = (s as Dictionary).duplicate(true)
+		sc["Id"] = _generate_unique_id()
+		var old_spid := str(sc.get("ParentId", ""))
+		if old_spid == old_eid:
+			sc["ParentId"] = new_id
+		elif mapped.has(old_spid):
+			sc["ParentId"] = str(mapped[old_spid])
+		scripts.append(sc)
+	# Восстанавливаем свойства компонентов из полной копии записи
+	# (Sound/TextLabel/ClickDetector, а также PrimaryPart-настройки модели).
+	# Ссылки на блоки/сущности переводим на новые id.
+	var src_extra: Variant = data.get("entity", {})
+	if typeof(src_extra) == TYPE_DICTIONARY:
+		for k in src_extra.keys():
+			if k == "Id" or k == "Type" or k == "Name" or k == "ParentId":
+				continue
+			var value: Variant = src_extra[k]
+			if (k == "PrimaryPart" or k == "C0" or k == "C1") and value is String:
+				value = str(mapped[str(value)]) if mapped.has(str(value)) else ""
+			entities.back()[k] = value
+	else:
+		# Ручной/старый формат без полной копии записи: ссылки лежат прямо
+		# в корне сериализованной сущности.
+		for key in ["PrimaryPart", "C0", "C1"]:
+			if not data.has(key):
+				continue
+			var ref_id := str(data.get(key, ""))
+			entities.back()[key] = str(mapped[ref_id]) if mapped.has(ref_id) else ""
+	# Вложенные сущности — копия с новым родителем. parent_id не задаём:
+	# родитель берётся из общей карты id (модель или её блок).
 	for ndata in data.get("nested", []):
 		if typeof(ndata) == TYPE_DICTIONARY:
-			_deserialize_entity(ndata, new_id)
+			_deserialize_entity(ndata, "", base_offset, mapped)
 	_sync_entities_to_project()
 	_sync_blocks_to_project()
+	_sync_scripts_to_project()
 	_sync_component_nodes()
 	return new_id
+
+# ==================== .mbmodel (готовые объекты AssetBox) ====================
+#
+# Формат — обычный JSON с обёрткой:
+#   {"format":"mbmodel","version":1,"entity":<сериализованная сущность>}
+# Внутри entity лежит полное поддерево (блоки, вложенные модели, компоненты),
+# поэтому импорт переиспользует тот же _deserialize_entity, что и Ctrl+V.
+
+const MBMODEL_FORMAT := "mbmodel"
+const MBMODEL_VERSION := 1
+const MODEL_IMPORT_CHUNK := 96
+const MODEL_COMPONENT_CHUNK := 32
+
+# Собирает позиции ВСЕХ блоков сериализованного поддерева (включая блоки
+# вложенных моделей): old id -> Vector3. Нужно, чтобы перенести готовую
+# модель в точку вставки, а не тащить её абсолютные координаты из мира-источника.
+func _collect_serialized_block_positions(data: Dictionary, out: Dictionary) -> void:
+	for meta in data.get("blocks", []):
+		if typeof(meta) != TYPE_DICTIONARY:
+			continue
+		var meta_d: Dictionary = meta
+		var bid := str(meta_d.get("id", ""))
+		if bid == "":
+			continue
+		out[bid] = Vector3(
+			float(meta_d.get("x", 0.0)),
+			float(meta_d.get("y", 0.0)),
+			float(meta_d.get("z", 0.0)))
+	for ndata in data.get("nested", []):
+		if typeof(ndata) == TYPE_DICTIONARY:
+			_collect_serialized_block_positions(ndata, out)
+
+# Точка отсчёта модели в файле: PrimaryPart, если он есть, иначе центр
+# объединённого AABB по позициям блоков. Это аналог get_entity_pivot().
+func _serialized_pivot(data: Dictionary) -> Vector3:
+	var positions := {}
+	_collect_serialized_block_positions(data, positions)
+	if positions.is_empty():
+		return Vector3.ZERO
+	var pp := ""
+	var extra: Variant = data.get("entity", {})
+	if typeof(extra) == TYPE_DICTIONARY and (extra as Dictionary).has("PrimaryPart"):
+		pp = str((extra as Dictionary).get("PrimaryPart", ""))
+	elif data.has("PrimaryPart"):
+		pp = str(data.get("PrimaryPart", ""))
+	if pp != "" and positions.has(pp):
+		return positions[pp]
+	var values: Array = positions.values()
+	var mn: Vector3 = values[0]
+	var mx: Vector3 = mn
+	for point in values:
+		var p: Vector3 = point
+		mn = mn.min(p)
+		mx = mx.max(p)
+	return (mn + mx) * 0.5
+
+# Габариты блоков в сериализованной модели (учитывая вложенные модели).
+# Нужно, чтобы вставить модель НА поверхность: низ — на точку луча курсора.
+func _collect_serialized_block_bounds(data: Dictionary, bounds: Dictionary) -> void:
+	for meta in data.get("blocks", []):
+		if typeof(meta) != TYPE_DICTIONARY:
+			continue
+		var md: Dictionary = meta
+		var p := Vector3(
+			float(md.get("x", md.get("X", 0.0))),
+			float(md.get("y", md.get("Y", 0.0))),
+			float(md.get("z", md.get("Z", 0.0))))
+		var s := Vector3(
+			float(md.get("size_x", md.get("SizeX", 1.0))),
+			float(md.get("size_y", md.get("SizeY", 1.0))),
+			float(md.get("size_z", md.get("SizeZ", 1.0))))
+		var mn := p - s * 0.5
+		var mx := p + s * 0.5
+		if bounds.is_empty():
+			bounds["min"] = mn
+			bounds["max"] = mx
+		else:
+			var cur_min: Vector3 = bounds["min"]
+			var cur_max: Vector3 = bounds["max"]
+			bounds["min"] = cur_min.min(mn)
+			bounds["max"] = cur_max.max(mx)
+	for ndata in data.get("nested", []):
+		if typeof(ndata) == TYPE_DICTIONARY:
+			_collect_serialized_block_bounds(ndata, bounds)
+
+# Размещение модели из .mbmodel: размеры, точка отсчёта (pivot) и расстояние
+# от pivot до низа модели. По нему AssetBox ставит модель на поверхность под
+# курсором так же, как обычные фигуры.
+func read_model_data(path: String) -> Dictionary:
+	if not FileAccess.file_exists(path):
+		return {}
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return {}
+	var text := f.get_as_text()
+	f.close()
+	var parsed: Variant = JSON.parse_string(text)
+	if typeof(parsed) != TYPE_DICTIONARY:
+		return {}
+	return parsed
+
+func get_model_placement_info(path: String, parsed_data: Dictionary = {}) -> Dictionary:
+	var payload: Dictionary = parsed_data
+	if payload.is_empty():
+		payload = read_model_data(path)
+	if payload.is_empty():
+		return {}
+	if payload.has("entity") and typeof(payload.get("entity")) == TYPE_DICTIONARY:
+		payload = payload.get("entity")
+	var bounds := {}
+	_collect_serialized_block_bounds(payload, bounds)
+	if bounds.is_empty():
+		return {}
+	var mn: Vector3 = bounds["min"]
+	var mx: Vector3 = bounds["max"]
+	var pivot := _serialized_pivot(payload)
+	return {
+		"pivot": pivot,
+		"min": mn,
+		"max": mx,
+		"size": mx - mn,
+		"bottom_offset": pivot.y - mn.y,
+		"half_height": (mx.y - mn.y) * 0.5,
+	}
+
+# ==================== Экспорт выделенного объекта в JSON ====================
+# Сохраняет выбранный блок/модель ВМЕСТЕ со всеми дочерними объектами:
+# под-блоками, вложенными моделями, компонентами и скриптами.
+# Формат совместим с миром редактора (blocks/entities/scripts), поэтому
+# файл можно открыть как обычный проект.
+func build_object_json_data(root_id: String) -> Dictionary:
+	if root_id == "":
+		return {}
+	if get_block_by_id(root_id) == null and get_entity(root_id).is_empty():
+		return {}
+	# Обходим граф родителей: корень + всё, что на него ссылается.
+	var included := {root_id: true}
+	var changed := true
+	while changed:
+		changed = false
+		for b in blocks:
+			if not is_instance_valid(b) or not b.has_meta("id"):
+				continue
+			var bid := str(b.get_meta("id"))
+			if included.has(bid):
+				continue
+			var pid := str(b.get_meta("parent_id", ""))
+			if pid != "" and included.has(pid):
+				included[bid] = true
+				changed = true
+		for e in entities:
+			var eid := str(e.get("Id", ""))
+			if eid == "" or included.has(eid):
+				continue
+			var epid := str(e.get("ParentId", ""))
+			if epid != "" and included.has(epid):
+				included[eid] = true
+				changed = true
+		for s in scripts:
+			var sid := str(s.get("Id", ""))
+			if sid == "" or included.has(sid):
+				continue
+			var spid := str(s.get("ParentId", ""))
+			if spid != "" and included.has(spid):
+				included[sid] = true
+				changed = true
+	var out_blocks: Array = []
+	for entry in _get_all_blocks_data():
+		if typeof(entry) != TYPE_DICTIONARY:
+			continue
+		if included.has(str((entry as Dictionary).get("Id", ""))):
+			out_blocks.append(entry)
+	var out_entities: Array = []
+	for e in entities:
+		if included.has(str(e.get("Id", ""))):
+			out_entities.append((e as Dictionary).duplicate(true))
+	var out_scripts: Array = []
+	for s in scripts:
+		if included.has(str(s.get("Id", ""))):
+			out_scripts.append((s as Dictionary).duplicate(true))
+	return {
+		"format": "misblocks-object",
+		"version": 1,
+		"root": root_id,
+		"blocks": out_blocks,
+		"entities": out_entities,
+		"scripts": out_scripts,
+	}
+
+func export_object_json(root_id: String, path: String) -> bool:
+	var data := build_object_json_data(root_id)
+	if data.is_empty():
+		return false
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return false
+	f.store_string(JSON.stringify(data, "\t"))
+	f.close()
+	return true
+
+func export_entity_model(entity_id: String, path: String) -> bool:
+	var src := get_entity(entity_id)
+	if src.is_empty():
+		return false
+	var serialized := _serialize_entity(src)
+	# Корень .mbmodel всегда самостоятельный объект: его старый ParentId
+	# относится к миру-источнику и после импорта стал бы «висячей» ссылкой.
+	serialized["ParentId"] = ""
+	if typeof(serialized.get("entity")) == TYPE_DICTIONARY:
+		(serialized["entity"] as Dictionary)["ParentId"] = ""
+	var payload := {
+		"format": MBMODEL_FORMAT,
+		"version": MBMODEL_VERSION,
+		"entity": serialized,
+	}
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return false
+	f.store_string(JSON.stringify(payload, "\t"))
+	f.close()
+	return true
+
+# Импорт из распарсенного .mbmodel. Принимает и обёртку, и «голую»
+# сериализованную сущность (на случай файлов, сохранённых вручную).
+# base_offset — КУДА поставить модель (точка её PrimaryPart/центра), а не
+# прибавка к старым координатам: иначе модель из далёкого места исходного
+# мира появлялась бы далеко от камеры.
+func _count_serialized_blocks(data: Dictionary) -> int:
+	var total := 0
+	for meta in data.get("blocks", []):
+		if typeof(meta) == TYPE_DICTIONARY:
+			total += 1
+	for ndata in data.get("nested", []):
+		if typeof(ndata) == TYPE_DICTIONARY:
+			total += _count_serialized_blocks(ndata)
+	return total
+
+func _collect_model_import_tasks(data: Dictionary, mapped: Dictionary,
+		parent_id: String, tasks: Array) -> void:
+	var old_eid := str(data.get("Id", ""))
+	var new_id := str(mapped.get(old_eid, ""))
+	var resolved_parent := parent_id
+	if resolved_parent == "":
+		var old_parent := str(data.get("ParentId", ""))
+		resolved_parent = str(mapped[old_parent]) if mapped.has(old_parent) else old_parent
+	var entity := {
+		"Id": new_id,
+		"Type": str(data.get("Type", "Model")),
+		"Name": str(data.get("Name", "Model")),
+		"ParentId": resolved_parent
+	}
+	entities.append(entity)
+	tasks.append({
+		"data": data,
+		"entity": entity,
+		"old_eid": old_eid,
+		"new_id": new_id
+	})
+	for ndata in data.get("nested", []):
+		if typeof(ndata) == TYPE_DICTIONARY:
+			_collect_model_import_tasks(ndata, mapped, "", tasks)
+
+func _apply_serialized_entity_extras(task: Dictionary, mapped: Dictionary) -> void:
+	var data: Dictionary = task["data"]
+	var entity: Dictionary = task["entity"]
+	var src_extra: Variant = data.get("entity", {})
+	if typeof(src_extra) == TYPE_DICTIONARY:
+		var extra: Dictionary = src_extra
+		for k in extra.keys():
+			if k == "Id" or k == "Type" or k == "Name" or k == "ParentId":
+				continue
+			var value: Variant = extra[k]
+			if (k == "PrimaryPart" or k == "C0" or k == "C1") and value is String:
+				value = str(mapped[str(value)]) if mapped.has(str(value)) else ""
+			entity[k] = value
+		return
+	for key in ["PrimaryPart", "C0", "C1"]:
+		if not data.has(key):
+			continue
+		var ref_id := str(data.get(key, ""))
+		entity[key] = str(mapped[ref_id]) if mapped.has(ref_id) else ""
+
+func _create_serialized_scripts(task: Dictionary, mapped: Dictionary) -> void:
+	var data: Dictionary = task["data"]
+	var old_eid := str(task["old_eid"])
+	var new_id := str(task["new_id"])
+	for s in data.get("scripts", []):
+		if typeof(s) != TYPE_DICTIONARY:
+			continue
+		var sc: Dictionary = (s as Dictionary).duplicate(true)
+		sc["Id"] = _generate_unique_id()
+		var old_spid := str(sc.get("ParentId", ""))
+		if old_spid == old_eid:
+			sc["ParentId"] = new_id
+		elif mapped.has(old_spid):
+			sc["ParentId"] = str(mapped[old_spid])
+		scripts.append(sc)
+
+func import_model_data(data: Dictionary, base_offset: Vector3 = Vector3.ZERO,
+		parent_id: String = "", on_progress: Callable = Callable()) -> String:
+	var t0 := Time.get_ticks_msec()
+	var payload: Dictionary = data
+	if data.has("entity") and typeof(data.get("entity")) == TYPE_DICTIONARY:
+		payload = data.get("entity")
+	if payload.is_empty() or str(payload.get("Type", "")) == "":
+		return ""
+	begin_bulk_sync()
+	var placement := base_offset - _serialized_pivot(payload)
+	var mapped: Dictionary = {}
+	_assign_serialized_ids(payload, mapped)
+	var tasks: Array = []
+	_collect_model_import_tasks(payload, mapped, parent_id, tasks)
+	var total := _count_serialized_blocks(payload)
+	print("[PERF] import_model_data: tasks=", tasks.size(), " blocks=", total, " prep_ms=", Time.get_ticks_msec() - t0)
+	var done := 0
+	if on_progress.is_valid():
+		on_progress.call(0, total)
+	var saved_offset := _entity_paste_offset
+	_entity_paste_offset = 0
+	var t_blocks := Time.get_ticks_msec()
+	for task_variant in tasks:
+		var task: Dictionary = task_variant
+		_apply_serialized_entity_extras(task, mapped)
+		_create_serialized_scripts(task, mapped)
+		var old_eid := str(task["old_eid"])
+		var new_id := str(task["new_id"])
+		var task_data: Dictionary = task["data"]
+		for meta_variant in task_data.get("blocks", []):
+			if typeof(meta_variant) != TYPE_DICTIONARY:
+				continue
+			var meta: Dictionary = meta_variant
+			var old_bid := str(meta.get("id", ""))
+			if not mapped.has(old_bid):
+				mapped[old_bid] = _generate_unique_id()
+			var m: Dictionary = meta.duplicate(true)
+			var old_parent := str(m.get("parent_id", ""))
+			m["id"] = str(mapped[old_bid])
+			var off_e := 1.0 * _entity_paste_offset
+			m["x"] = float(m.get("x", 0.0)) + off_e + placement.x
+			m["y"] = float(m.get("y", 0.0)) + placement.y
+			m["z"] = float(m.get("z", 0.0)) + off_e + placement.z
+			if old_parent == old_eid:
+				m["parent_id"] = new_id
+			elif mapped.has(old_parent):
+				m["parent_id"] = str(mapped[old_parent])
+			else:
+				m["parent_id"] = ""
+			add_block_from_metadata(m)
+			done += 1
+			if done % MODEL_IMPORT_CHUNK == 0:
+				if on_progress.is_valid():
+					on_progress.call(done, total)
+				await get_tree().process_frame
+		if on_progress.is_valid():
+			on_progress.call(done, total)
+		await get_tree().process_frame
+	print("[PERF] import_model_data: blocks_ms=", Time.get_ticks_msec() - t_blocks, " done=", done)
+	_entity_paste_offset = saved_offset
+	_sync_component_nodes()
+	var had_components := _component_sync_queued
+	_component_sync_queued = false
+	var t_end := Time.get_ticks_msec()
+	end_bulk_sync()
+	print("[PERF] import_model_data: end_bulk_sync_ms=", Time.get_ticks_msec() - t_end)
+	if had_components:
+		var t_comp := Time.get_ticks_msec()
+		await _flush_component_nodes_chunked()
+		print("[PERF] import_model_data: components_ms=", Time.get_ticks_msec() - t_comp)
+	if on_progress.is_valid():
+		on_progress.call(done, total)
+	print("[PERF] import_model_data: total_ms=", Time.get_ticks_msec() - t0)
+	return str(tasks[0]["new_id"]) if not tasks.is_empty() else ""
+
+func import_model_file(path: String, base_offset: Vector3 = Vector3.ZERO,
+		parent_id: String = "", parsed_data: Dictionary = {},
+		on_progress: Callable = Callable()) -> String:
+	var data: Dictionary = parsed_data
+	if data.is_empty():
+		data = read_model_data(path)
+	if data.is_empty():
+		return ""
+	return await import_model_data(data, base_offset, parent_id, on_progress)
 
 # Полное удаление модели: сущность + ВСЕ блоки поддерева (включая блоки
 # вложенных моделей и блок-в-блок) + их скрипты. Для Delete по модели.
@@ -1919,22 +3455,75 @@ func ungroup_entity(entity_id: String) -> bool:
 #
 # Возвращает id новой модели ("" — если блоков нет).
 func group_blocks(block_ids: Array) -> String:
-	var ids: Array = []
+	# В новую модель можно вложить И блоки, И уже существующие модели
+	# (Model into Model). Сущности приходят с префиксом "E:" из Explorer.
+	var blocks_to_group: Array = []
+	var entities_to_group: Array = []
 	for raw in block_ids:
 		var sid := str(raw)
-		# Пустые id и сущности пропускаем: в модель попадают только блоки
-		if sid == "" or sid.begins_with("E:"):
+		if sid == "":
 			continue
-		ids.append(sid)
-	if ids.is_empty():
+		if sid.begins_with("E:"):
+			sid = sid.substr(2)
+		if _is_entity_id(sid):
+			if not entities_to_group.has(sid):
+				entities_to_group.append(sid)
+		elif get_block_by_id(sid) != null:
+			if not blocks_to_group.has(sid):
+				blocks_to_group.append(sid)
+	# Блоки, которые уже входят в одну из выбранных моделей, не вырываем.
+	for eid in entities_to_group:
+		var members := get_entity_member_ids(eid)
+		for b in members:
+			blocks_to_group.erase(str(b))
+	if blocks_to_group.is_empty() and entities_to_group.is_empty():
 		return ""
+
+	# ОБЩИЙ РОДИТЕЛЬ: новая модель должна появиться ТАМ ЖЕ, где лежат
+	# выделенные объекты. Если собираем блоки внутри модели — новая модель
+	# становится вложенной в неё (Model inside Model), а не уезжает в корень.
+	var moving: Dictionary = {}
+	for eid in entities_to_group:
+		moving[eid] = true
+	for sid in blocks_to_group:
+		moving[sid] = true
+	var common_parent := ""
+	var have_parent := false
+	var parents_agree := true
+	for sid in blocks_to_group:
+		var b = get_block_by_id(sid)
+		var pid := ""
+		if b != null and b.has_meta("parent_id"):
+			pid = str(b.get_meta("parent_id"))
+		if not have_parent:
+			common_parent = pid
+			have_parent = true
+		elif pid != common_parent:
+			parents_agree = false
+	for eid in entities_to_group:
+		var e := get_entity(eid)
+		var pid := str(e.get("ParentId", "")) if not e.is_empty() else ""
+		if not have_parent:
+			common_parent = pid
+			have_parent = true
+		elif pid != common_parent:
+			parents_agree = false
+	# Если общий родитель сам входит в группу — получился бы цикл.
+	if not parents_agree or common_parent == "" or moving.has(common_parent):
+		common_parent = ""
+
 	var g = add_entity("Model")
 	if g.is_empty():
 		return ""
 	var gid := str(g.get("Id", ""))
-	for sid in ids:
+	if common_parent != "":
+		set_parent(gid, common_parent, "entity")
+	for eid in entities_to_group:
+		set_parent(eid, gid, "entity")
+	for sid in blocks_to_group:
 		set_parent(sid, gid, "block")
-	print("📦 Model created with ", ids.size(), " block(s): ", gid)
+	print("📦 Model created with ", blocks_to_group.size(), " block(s) and ",
+			entities_to_group.size(), " nested model(s): ", gid)
 	return gid
 
 # Group to Folder: создаёт сущность Folder; выделенная сущность/блок
@@ -1963,7 +3552,7 @@ func remove_block(block):
 				rem_light.queue_free()
 			light_nodes.erase(str(e.get("Id", "")))
 			entities.remove_at(i)
-		elif etype in ["Sound", "TextLabel", "ClickDetector"] \
+		elif etype in ["Sound", "TextLabel", "ClickDetector", "Decal", "PhysicsMove", "Weld", "Value"] \
 				and str(e.get("ParentId", "")) == bid:
 			_remove_component_entity(str(e.get("Id", "")), etype)
 			entities.remove_at(i)
@@ -2030,13 +3619,13 @@ func duplicate_block(block, at_original: bool = false, offset := Vector3(1, 0, 1
 		sc["ParentId"] = actual_new_id
 		scripts.append(sc)
 		copied_scripts += 1
-	print("🔬 duplicate_block: скопировано скриптов = ", copied_scripts)
+	print("🔬 duplicate_block: scripts copied = ", copied_scripts)
 	var entity_snapshot: Array = []
 	for e in entities:
 		if typeof(e) == TYPE_DICTIONARY:
 			entity_snapshot.append((e as Dictionary).duplicate(true))
 	for e in entity_snapshot:
-		if not ["Light", "Sound", "TextLabel", "ClickDetector"].has(
+		if not ["Light", "Sound", "TextLabel", "ClickDetector", "TouchDetector", "Decal", "PhysicsMove", "Weld", "Value"].has(
 				str(e.get("Type", ""))):
 			continue
 		if str(e.get("ParentId", "")) != old_id:
@@ -2079,56 +3668,66 @@ func add_block_from_metadata(meta: Dictionary) -> MeshInstance3D:
 	block_metadata[block] = meta
 	_apply_properties_to_block(block, meta)
 	blocks.append(block)
+	if str(meta.get("type", "")) == "Sculpture" and typeof(meta.get("sculpture_ops", null)) == TYPE_ARRAY:
+		call_deferred("_deferred_rebuild_sculpture", str(block.get_meta("id", "")))
 	# Только память - файл пишется по Ctrl+S
 	_sync_blocks_to_project()
 	return block
 
 func _apply_properties_to_block(block, metadata):
 	if not is_instance_valid(block): return
-	
+	# GAP FILL: меш и коллизия строятся из сохранённых треугольных точек.
+	# Делаем это ДО материала/масштаба: тип блока уже известен из metadata.
+	if str(metadata.get("type", "")) == "GapFill":
+		_rebuild_gap_fill_geometry(block, metadata)
+	if str(metadata.get("type", "")) == "Sculpture":
+		block.set_meta("sculpture_ops", (metadata.get("sculpture_ops", []) as Array).duplicate(true))
+		block.set_meta("sculpture_use_single_color", bool(metadata.get("sculpture_use_single_color", false)))
+		if typeof(metadata.get("sculpture_ops", null)) == TYPE_ARRAY and not (metadata.get("sculpture_ops", []) as Array).is_empty():
+			pass
+
 	# Материал ставим на ИНСТАНС (override), а не в меш: блоки могут делить
 	# ресурс меша (добавки/инстансы), и мутация shared-ресурса красила бы
 	# все блоки одной формы разом.
-	var mat = StandardMaterial3D.new()
 	var color = Color(metadata["color"])
-	mat.albedo_color = color
 	var alpha = 1.0 - metadata["transparency"]
-	if alpha < 1.0:
-		# Действительно прозрачный блок - используем alpha-блендинг
-		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		mat.albedo_color.a = alpha
-	else:
-		# Непрозрачный блок: обычный материал с записью в буфер глубины.
-		# У прозрачных материалов depth write отключён, поэтому у тора/
-		# капсулы/клина задние грани просвечивали сквозь передние и были
-		# видны «внутренности».
-		mat.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
-		mat.albedo_color.a = 1.0
-	# ОТСЕЧЕНИЕ ЗАДНИХ ГРАНЕЙ — обычное, как у куба.
-	#
-	# CULL_DISABLED для Wedge давал инверсию освещения: задние грани
-	# рисовались с обратной нормалью, и сторона, обращённая к свету,
-	# выглядела затемнённой. Меш клина замкнут, поэтому дыр без
-	# двустороннего рендера не будет.
-	mat.cull_mode = BaseMaterial3D.CULL_BACK
-	# Материал поверхности (Plastic/Concrete/Metal/...) поверх цвета блока.
-	# Bricks: CPU-bake склеивает кирпич (с тинтом) и нейтральный раствор в
-	# одну текстуру — материал остаётся StandardMaterial3D (белый albedo).
+	var mat_sx := float(metadata.get("size_x", 1.0))
+	var mat_sy := float(metadata.get("size_y", 1.0))
+	var mat_sz := float(metadata.get("size_z", 1.0))
 	var mat_name := str(metadata.get("material", "Plastic"))
-	var mat_out: Material = Materials.apply(mat, mat_name, Vector3(
-		float(metadata.get("size_x", 1.0)),
-		float(metadata.get("size_y", 1.0)),
-		float(metadata.get("size_z", 1.0))
-	))
+	var color_hex := color.to_html(false)
+	var mat_key := "%s|%s|%.3f|%.3f,%.3f,%.3f" % [mat_name, color_hex, alpha, mat_sx, mat_sy, mat_sz]
+	var cached: Variant = _block_material_cache.get(mat_key)
+	var mat_out: Material = null
+	if cached is Material:
+		mat_out = (cached as Material).duplicate() as Material
+	else:
+		var mat = StandardMaterial3D.new()
+		mat.albedo_color = color
+		if alpha < 1.0:
+			mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			mat.albedo_color.a = alpha
+		else:
+			mat.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+			mat.albedo_color.a = 1.0
+		mat.cull_mode = BaseMaterial3D.CULL_BACK
+		var base: Material = Materials.apply(mat, mat_name, Vector3(mat_sx, mat_sy, mat_sz))
+		_block_material_cache[mat_key] = base
+		mat_out = base.duplicate() as Material
 	block.set_meta("material", mat_name)
 	# Neon — только самосветящийся материал (эмиссия), БЕЗ источника света:
 	# светом управляет отдельный компонент Light.
 	# Цвет/прозрачность храним в мете: у запечённого Bricks albedo белый
 	# (цвет в текстуре), поэтому панель свойств и сохранение читают цвет
 	# именно отсюда.
-	block.set_meta("color", color.to_html(false))
+	block.set_meta("color", color_hex)
 	block.set_meta("transparency", float(metadata["transparency"]))
 	block.set_meta("parent_id", str(metadata.get("parent_id", "")))
+	block.set_meta("sculpt_negate", bool(metadata.get("sculpt_negate", false)))
+	block.set_meta("sculpt_role", str(metadata.get("sculpt_role", "")))
+	if str(metadata.get("type", "")) == "Sculpture":
+		block.set_meta("sculpture_ops", (metadata.get("sculpture_ops", []) as Array).duplicate(true))
+		block.set_meta("sculpture_use_single_color", bool(metadata.get("sculpture_use_single_color", false)))
 	# ТИП БЛОКА В МЕТЕ — НУЖЕН ДЛЯ ПОИСКА ОСОБЫХ БЛОКОВ.
 	#
 	# Player._find_nearest_seat ищет сиденья по meta("type") == "SeatBlock",
@@ -2136,7 +3735,28 @@ func _apply_properties_to_block(block, metadata):
 	# выставлялась, и сиденья «не находились» (в логе «No seat nearby» на
 	# каждом нажатии E, хотя блок в мире есть).
 	block.set_meta("type", str(metadata.get("type", "Cube")))
-	block.set_surface_override_material(0, mat_out)
+	# Anchor / Lock: defaults keep old projects and freshly added blocks
+	# frozen, exactly as the editor expects.
+	block.set_meta("anchored", bool(metadata.get("anchored", true)))
+	block.set_meta("can_collide", bool(metadata.get("can_collide", true)))
+	block.set_meta("locked", bool(metadata.get("locked", false)))
+	var use_single_color := bool(metadata.get("sculpture_use_single_color", false)) and str(metadata.get("type", "")) == "Sculpture"
+	var has_per_surface := bool(block.get_meta("_sculpture_mesh_has_materials", false)) and str(metadata.get("type", "")) == "Sculpture"
+	if str(metadata.get("type", "")) == "Sculpture" and block.mesh != null and block.mesh.get_surface_count() > 0:
+		if use_single_color or not has_per_surface:
+			for i in range(block.mesh.get_surface_count()):
+				block.set_surface_override_material(i, mat_out)
+		else:
+			for i in range(block.mesh.get_surface_count()):
+				block.set_surface_override_material(i, null)
+	else:
+		block.set_surface_override_material(0, mat_out)
+	if bool(metadata.get("sculpt_negate", false)) and str(metadata.get("type", "")) != "Sculpture":
+		var nmat := StandardMaterial3D.new()
+		nmat.albedo_color = Color(0.9, 0.2, 0.2, 0.45)
+		nmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		nmat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		block.set_surface_override_material(0, nmat)
 
 	# SPAWNBLOCK: рисунок человечка на ВЕРХНЕЙ грани.
 	#
@@ -2252,6 +3872,7 @@ func save_block_to_json(block: MeshInstance3D):
 	metadata["rot_x"] = block.rotation.x
 	metadata["rot_y"] = block.rotation.y
 	metadata["rot_z"] = block.rotation.z
+	blocks_revision += 1
 
 	# СИНХРОНИЗАЦИЮ С ПРОЕКТОМ ЗДЕСЬ НЕ ДЕЛАЕМ.
 	#
@@ -2322,11 +3943,11 @@ func remove_script(script_id: String) -> bool:
 	var is_block := get_block_by_id(script_id) != null
 	var is_entity := not get_entity(script_id).is_empty()
 	if is_block or is_entity:
-		print("⚠️ remove_script: ", script_id, " — это ",
-				"блок" if is_block else "сущность",
-				", а не скрипт. Объект НЕ удалён.")
+		print("⚠️ remove_script: ", script_id, " — this is a ",
+				"block" if is_block else "entity",
+				", not a script. The object was NOT deleted.")
 		return false
-	print("⚠️ remove_script: скрипт ", script_id, " не найден")
+	print("⚠️ remove_script: script ", script_id, " not found")
 	return false
 
 func get_script_by_id(script_id: String) -> Dictionary:
@@ -2347,8 +3968,55 @@ func load_scripts_from_data(data: Dictionary):
 		scripts.append((item as Dictionary).duplicate(true))
 
 func _sync_scripts_to_project():
+	scripts_revision += 1
+	if _bulk_sync_depth > 0:
+		return
 	if project_manager:
 		project_manager.update_scripts(_duplicate_scripts())
+
+# Буфер скрипта: копировать/вырезать/вставить (как блоки и модели).
+func copy_script_to_clipboard(script_id: String) -> bool:
+	var src := get_script_by_id(script_id)
+	if src.is_empty():
+		return false
+	script_clipboard = (src as Dictionary).duplicate(true)
+	_script_paste_offset = 1
+	return true
+
+func cut_script_to_clipboard(script_id: String) -> bool:
+	if not copy_script_to_clipboard(script_id):
+		return false
+	return remove_script(script_id)
+
+func has_script_clipboard() -> bool:
+	return not script_clipboard.is_empty()
+
+func paste_script_from_clipboard(target_parent_id: String = "") -> String:
+	if script_clipboard.is_empty():
+		return ""
+	var sc: Dictionary = script_clipboard.duplicate(true)
+	sc["Id"] = _generate_unique_id()
+	var src_parent := str(script_clipboard.get("ParentId", ""))
+	var dst_parent := target_parent_id
+	if dst_parent == "":
+		dst_parent = src_parent
+	sc["ParentId"] = dst_parent
+	sc["Name"] = str(sc.get("Name", "Script")) + " Copy"
+	scripts.append(sc)
+	_sync_scripts_to_project()
+	_script_paste_offset += 1
+	return str(sc.get("Id", ""))
+
+func duplicate_script(script_id: String) -> String:
+	var src := get_script_by_id(script_id)
+	if src.is_empty():
+		return ""
+	var sc: Dictionary = (src as Dictionary).duplicate(true)
+	sc["Id"] = _generate_unique_id()
+	sc["Name"] = str(sc.get("Name", "Script")) + " Copy"
+	scripts.append(sc)
+	_sync_scripts_to_project()
+	return str(sc.get("Id", ""))
 
 
 # ==================== СНИМКИ МИРА (для Undo/Redo) ====================
@@ -2359,11 +4027,15 @@ func _sync_scripts_to_project():
 # идёт обычными load_*_from_data — никакого отдельного загрузчика не
 # нужно, и Undo гарантированно даёт такое же состояние, как сохранение.
 func get_world_snapshot() -> Dictionary:
-	return {
-		"blocks": _get_all_blocks_data().duplicate(true),
+	var t0 := Time.get_ticks_msec()
+	var blocks_data := _get_all_blocks_data()
+	var out := {
+		"blocks": blocks_data,
 		"entities": entities.duplicate(true),
 		"scripts": _duplicate_scripts()
 	}
+	print("[PERF] get_world_snapshot: blocks=", blocks_data.size(), " entities=", entities.size(), " scripts=", scripts.size(), " ms=", Time.get_ticks_msec() - t0)
+	return out
 
 
 # Восстанавливает мир из снимка.
@@ -2397,15 +4069,17 @@ func restore_world_snapshot(snapshot: Dictionary) -> void:
 	# уже пуст (то есть ничего не потеряем).
 	# ====================================================================
 	if (blocks_data as Array).is_empty() and not blocks.is_empty():
-		print("🛑 UNDO BLOCKED: снимок содержит 0 блоков, а в сцене ",
-				blocks.size(), ". Мир НЕ тронут, чтобы не уничтожить его. ",
-				"Скорее всего шаг истории собран некорректно.")
+		print("🛑 UNDO BLOCKED: snapshot contains 0 blocks, but the scene has ",
+				blocks.size(), ". The world was NOT touched to avoid destroying it. ",
+				"The history step was probably captured incorrectly.")
 		return
 	# ВОССТАНОВЛЕНИЕ В ДВА ШАГА: блоки, потом сущности.
 	#
-	# _apply_blocks_data создаёт блоки уже с parent_id из снимка, поэтому
-	# вложенность Model после отмены восстанавливается как была.
-	_apply_blocks_data(blocks_data)
+	# Блоки с теми же id и тем же типом обновляем НА МЕСТЕ. Полное
+	# пересоздание сцены на каждый Ctrl+Z заставляло скульптуры на несколько
+	# кадров показывать единичный BoxMesh, пока CSG пересобирал меш — визуально
+	# это выглядело как «юнион исчез».
+	_restore_blocks_reconcile(blocks_data)
 	entities = []
 	for e in entities_data:
 		if typeof(e) == TYPE_DICTIONARY:
@@ -2418,11 +4092,52 @@ func restore_world_snapshot(snapshot: Dictionary) -> void:
 	# иначе они ссылались бы на удалённые объекты.
 	if has_method("_rebuild_light_nodes"):
 		call("_rebuild_light_nodes")
+	# Компоненты (TextLabel/Sound/ClickDetector/Decal/Weld) тоже зависят от
+	# блоков-родителей: после отмены их ноды нужно создать заново, иначе
+	# подписи и звуки «пропадают» до перезагрузки проекта.
+	if has_method("_rebuild_component_nodes"):
+		call("_rebuild_component_nodes")
 	_sync_blocks_to_project()
 	_sync_entities_to_project()
 	_sync_scripts_to_project()
 	print("♻️ World restored: ", blocks.size(), " blocks, ", entities.size(),
 			" entities, ", scripts.size(), " scripts")
+
+func _restore_blocks_reconcile(blocks_data: Array) -> void:
+	var old_blocks: Array = blocks.duplicate()
+	var old_meta: Dictionary = block_metadata.duplicate()
+	var old_by_id: Dictionary = {}
+	for b in old_blocks:
+		if is_instance_valid(b) and b.has_meta("id"):
+			old_by_id[str(b.get_meta("id"))] = b
+	blocks = []
+	block_metadata = {}
+	var kept: Dictionary = {}
+	for item in blocks_data:
+		if typeof(item) != TYPE_DICTIONARY:
+			continue
+		var meta := _metadata_from_entry(item)
+		var bid := str(meta.get("id", ""))
+		var old = old_by_id.get(bid, null) if bid != "" else null
+		var can_reuse := old != null and is_instance_valid(old) and not kept.has(old)
+		if can_reuse:
+			var old_type := str((old_meta.get(old, {}) as Dictionary).get("type", old.get_meta("type", "")))
+			if old_type != str(meta.get("type", "")):
+				can_reuse = false
+		if can_reuse:
+			kept[old] = true
+			block_metadata[old] = meta
+			old.set_meta("id", bid)
+			old.set_meta("name", str(meta.get("name", "Brick")))
+			_apply_properties_to_block(old, meta)
+			blocks.append(old)
+			if str(meta.get("type", "")) == "Sculpture" and typeof(meta.get("sculpture_ops", null)) == TYPE_ARRAY:
+				call_deferred("_deferred_rebuild_sculpture", bid)
+		else:
+			_create_block_from_entry(item)
+	for b in old_blocks:
+		if not kept.has(b) and is_instance_valid(b):
+			b.queue_free()
 
 func _get_all_blocks_data() -> Array:
 	# Собирает данные ВСЕХ блоков из живой сцены. Параметры позиции/размера/
@@ -2433,84 +4148,269 @@ func _get_all_blocks_data() -> Array:
 	for b in blocks:
 		if not is_instance_valid(b):
 			continue
-		
-		var b_meta: Dictionary = {}
-		if block_metadata.has(b):
-			b_meta = (block_metadata[b] as Dictionary).duplicate(true)
-		
-		# Живые параметры из ноды (всегда актуальны)
-		var x = b.position.x
-		var y = b.position.y
-		var z = b.position.z
-		var sx = b.scale.x
-		var sy = b.scale.y
-		var sz = b.scale.z
-		var rx = b.rotation.x
-		var ry = b.rotation.y
-		var rz = b.rotation.z
-		
-		# Тип/имя/id: из меты или из ноды
-		var bid = str(b_meta.get("id", b.get_meta("id", "")))
-		var bname = str(b_meta.get("name", b.get_meta("name", "Brick")))
-		var btype = str(b_meta.get("type", b.get_meta("name", "Cube")))
-		
-		# Цвет/прозрачность: из меты (всегда актуальна — ставится в
-		# _apply_properties_to_block); из материала — как запасной вариант.
-		# У запечённого Bricks albedo белый — читать только из меты.
-		var color_str = str(b_meta.get("color", "#FFFFFF"))
-		var transparency = float(b_meta.get("transparency", 0.0))
-		if not b_meta.has("color") or not b_meta.has("transparency"):
-			var mat = b.get_surface_override_material(0) if b is MeshInstance3D else null
-			if mat == null and b.mesh and b.mesh.get_surface_count() > 0:
-				mat = b.mesh.surface_get_material(0)
-			if mat is StandardMaterial3D:
-				color_str = mat.albedo_color.to_html(false)
-				transparency = 1.0 - mat.albedo_color.a
-		
-		var entry := {
-			"Id": bid,
-			"Name": bname,
-			"Type": btype,
-			"Material": str(b_meta.get("material", "Plastic")),
-			"Color": color_str,
-			"Transparency": transparency,
-			"ParentId": str(b_meta.get("parent_id", "")),
-			"X": x,
-			"Y": y,
-			"Z": z,
-			"SizeX": sx,
-			"SizeY": sy,
-			"SizeZ": sz,
-			"RotX": rx,
-			"RotY": ry,
-			"RotZ": rz,
-			# ПОЛНЫЙ СНИМОК МЕТАДАННЫХ.
-			#
-			# Каждый блок может нести доп. свойства (служебные метки,
-			# пользовательские данные, поля от скриптов). Раньше снимок
-			# брал только «стандартные» ключи выше, и при Ctrl+Z такие
-			# свойства ТЕРЯЛИСЬ — блок возвращался, но «обеднённым».
-			#
-			# Здесь копируется весь словарь метаданных. При восстановлении
-			# (add_block_from_metadata) он ложится в block_metadata, а
-			# известные ключи ниже перекрывают его актуальными значениями
-			# из ноды — поэтому позиция/размер/поворот всегда свежие.
-			"_meta": b_meta.duplicate(true)
-		}
-		blocks_data.append(entry)
+		blocks_data.append(_block_entry(b))
 	return blocks_data
+
+# Одна запись блока — для Team Create: отправляем только изменённые блоки,
+# а не пересобираем весь мир на каждое движение.
+func _block_entry(b) -> Dictionary:
+	var b_meta: Dictionary = {}
+	if block_metadata.has(b):
+		b_meta = (block_metadata[b] as Dictionary).duplicate(true)
+	
+	# Живые параметры из ноды (всегда актуальны)
+	var x = b.position.x
+	var y = b.position.y
+	var z = b.position.z
+	var sx = b.scale.x
+	var sy = b.scale.y
+	var sz = b.scale.z
+	var rx = b.rotation.x
+	var ry = b.rotation.y
+	var rz = b.rotation.z
+	
+	# Тип/имя/id: из меты или из ноды
+	var bid = str(b_meta.get("id", b.get_meta("id", "")))
+	var bname = str(b_meta.get("name", b.get_meta("name", "Brick")))
+	var btype = str(b_meta.get("type", b.get_meta("name", "Cube")))
+	
+	# Цвет/прозрачность: из меты (всегда актуальна — ставится в
+	# _apply_properties_to_block); из материала — как запасной вариант.
+	# У запечённого Bricks albedo белый — читать только из меты.
+	var color_str = str(b_meta.get("color", "#FFFFFF"))
+	var transparency = float(b_meta.get("transparency", 0.0))
+	if not b_meta.has("color") or not b_meta.has("transparency"):
+		var mat = b.get_surface_override_material(0) if b is MeshInstance3D else null
+		if mat == null and b.mesh and b.mesh.get_surface_count() > 0:
+			mat = b.mesh.surface_get_material(0)
+		if mat is StandardMaterial3D:
+			color_str = mat.albedo_color.to_html(false)
+			transparency = 1.0 - mat.albedo_color.a
+	
+	# В СНИМОК КЛАДЁМ ТОЛЬКО ДОПОЛНИТЕЛЬНЫЕ ПОЛЯ МЕТЫ.
+	#
+	# b_meta целиком дублировал все стандартные ключи (id/name/type/...),
+	# которые и так уже есть в записи выше. На каждом действии снимок
+	# мира вырастал почти вдвое, а Undo хранит десятки снимков — отсюда
+	# рост памяти и постепенные зависания.
+	var extra_meta: Dictionary = b_meta.duplicate(true)
+	for std_key in ["id", "name", "type", "material", "color",
+			"transparency", "parent_id", "x", "y", "z",
+			"size_x", "size_y", "size_z", "rot_x", "rot_y", "rot_z",
+			"anchored", "locked", "can_collide",
+			"sculpt_negate", "sculpt_role", "sculpture_ops", "sculpture_use_single_color"]:
+		extra_meta.erase(std_key)
+	var entry := {
+		"Id": bid,
+		"Name": bname,
+		"Type": btype,
+		"Material": str(b_meta.get("material", "Plastic")),
+		"Color": color_str,
+		"Transparency": transparency,
+		"ParentId": str(b_meta.get("parent_id", "")),
+		"X": x,
+		"Y": y,
+		"Z": z,
+		"SizeX": sx,
+		"SizeY": sy,
+		"SizeZ": sz,
+		"RotX": rx,
+		"RotY": ry,
+		"RotZ": rz,
+		"Anchored": bool(b.get_meta("anchored", b_meta.get("anchored", true))),
+		"CanCollide": bool(b.get_meta("can_collide", b_meta.get("can_collide", true))),
+		"Locked": bool(b.get_meta("locked", b_meta.get("locked", false))),
+		"SculptNegate": bool(b_meta.get("sculpt_negate", b.get_meta("sculpt_negate", false))),
+		"SculptRole": str(b_meta.get("sculpt_role", b.get_meta("sculpt_role", ""))),
+		"SculptureOps": ((b_meta.get("sculpture_ops", [])) as Array).duplicate(true) if typeof(b_meta.get("sculpture_ops", null)) == TYPE_ARRAY else [],
+		"SculptureUseSingleColor": bool(b_meta.get("sculpture_use_single_color", false)),
+		# ПОЛНЫЙ СНИМОК МЕТАДАННЫХ.
+		#
+		# Каждый блок может нести доп. свойства (служебные метки,
+		# пользовательские данные, поля от скриптов). Раньше снимок
+		# брал только «стандартные» ключи выше, и при Ctrl+Z такие
+		# свойства ТЕРЯЛИСЬ — блок возвращался, но «обеднённым».
+		#
+		# Здесь копируется весь словарь метаданных. При восстановлении
+		# (add_block_from_metadata) он ложится в block_metadata, а
+		# известные ключи ниже перекрывают его актуальными значениями
+		# из ноды — поэтому позиция/размер/поворот всегда свежие.
+		"_meta": extra_meta
+	}
+	return entry
 
 func get_all_blocks_data() -> Array:
 	return _get_all_blocks_data()
+
+# Один блок по id — для точечной синхронизации Team Create.
+func get_block_data(block_id: String) -> Dictionary:
+	var b = get_block_by_id(block_id)
+	return _block_entry(b) if b != null else {}
+
+func _sculpture_selected_blocks() -> Array:
+	return []
+
+func sculpt_union_selected(selected_ids: Array) -> Dictionary:
+	var ids: Array = []
+	for r in selected_ids:
+		var s := str(r)
+		if s != "" and not ids.has(s):
+			ids.append(s)
+	var blocks_sel: Array = []
+	for idv in ids:
+		var b = get_block_by_id(str(idv))
+		if b != null and is_instance_valid(b) and block_metadata.has(b):
+			blocks_sel.append(b)
+	if blocks_sel.size() < 2:
+		return {}
+	var sculptures: Array = []
+	var negates: Array = []
+	var solids: Array = []
+	for b in blocks_sel:
+		if _is_sculpture_block(b):
+			sculptures.append(b)
+		elif _is_negated_block(b):
+			negates.append(b)
+		else:
+			solids.append(b)
+	var ops: Array = []
+	var base: MeshInstance3D = null
+	var consumed: Array = []
+	if not sculptures.is_empty():
+		base = sculptures[0]
+		var base_meta: Dictionary = block_metadata.get(base, {})
+		var base_ops = base_meta.get("sculpture_ops", [])
+		if typeof(base_ops) == TYPE_ARRAY:
+			ops = (base_ops as Array).duplicate(true)
+		for i in range(1, sculptures.size()):
+			var sb = sculptures[i]
+			var sm: Dictionary = block_metadata.get(sb, {})
+			var sops = sm.get("sculpture_ops", [])
+			if typeof(sops) == TYPE_ARRAY:
+				var sb_basis: Basis = (sb.global_transform.basis as Basis).orthonormalized()
+				var base_basis: Basis = (base.global_transform.basis as Basis).orthonormalized()
+				var rebased: Array = _sculpture_rebase_ops(sops as Array, sb.global_position, base.global_position, sb_basis, base_basis)
+				for e in rebased:
+					ops.append((e as Dictionary).duplicate(true))
+			consumed.append(sb)
+	elif not solids.is_empty():
+		base = solids[0]
+		ops.append(_sculpture_operand_from_snapshot(_sculpture_snapshot_block(base), "union"))
+	else:
+		return {}
+	for b in solids:
+		if b == base:
+			continue
+		ops.append(_sculpture_operand_from_snapshot(_sculpture_snapshot_block(b), "union"))
+		consumed.append(b)
+	for b in negates:
+		ops.append(_sculpture_operand_from_snapshot(_sculpture_snapshot_block(b), "subtract"))
+		consumed.append(b)
+	if base == null or ops.is_empty():
+		return {}
+	var base_meta: Dictionary = block_metadata.get(base, {})
+	if str(base_meta.get("type", "")) != "Sculpture":
+		base_meta = _sculpture_snapshot_block(base)
+	base_meta["type"] = "Sculpture"
+	if str(base_meta.get("name", "")) == "" or str(base_meta.get("name", "Block")) == "Block" or str(base_meta.get("name", "")).begins_with("Cube") or str(base_meta.get("name", "")).begins_with("Sphere") or str(base_meta.get("name", "")).begins_with("Cylinder") or str(base_meta.get("name", "")).begins_with("Wedge") or str(base_meta.get("name", "")).begins_with("Torus") or str(base_meta.get("name", "")).begins_with("SpawnBlock") or str(base_meta.get("name", "")).begins_with("SeatBlock"):
+		base_meta["name"] = "Sculpture"
+	base_meta["sculpture_ops"] = ops.duplicate(true)
+	base_meta["sculpt_role"] = ""
+	base_meta["sculpt_negate"] = false
+	if not base_meta.has("sculpture_use_single_color"):
+		base_meta["sculpture_use_single_color"] = false
+	base_meta["name"] = "Sculpture" if str(base_meta.get("name", "")) == "" else str(base_meta.get("name", "Sculpture"))
+	var bb := base.global_transform.basis.orthonormalized()
+	base_meta["sculpt_origin_x"] = base.global_position.x
+	base_meta["sculpt_origin_y"] = base.global_position.y
+	base_meta["sculpt_origin_z"] = base.global_position.z
+	base_meta["sculpt_origin_basis"] = [bb.x.x,bb.x.y,bb.x.z,bb.y.x,bb.y.y,bb.y.z,bb.z.x,bb.z.y,bb.z.z]
+	base.set_meta("type", "Sculpture")
+	base.set_meta("name", str(base_meta.get("name", "Sculpture")))
+	base.set_meta("sculpture_ops", ops.duplicate(true))
+	block_metadata[base] = base_meta
+	await _rebuild_sculpture_geometry(base, base_meta)
+	block_metadata[base] = base_meta
+	_apply_properties_to_block(base, base_meta)
+	for b in consumed:
+		if b != base:
+			remove_block(b)
+	_sync_blocks_to_project()
+	return {"id": str(base.get_meta("id", ""))}
+
+func sculpt_negate_selected(selected_ids: Array) -> int:
+	var changed := 0
+	for r in selected_ids:
+		var b = get_block_by_id(str(r))
+		if b == null or not is_instance_valid(b) or not block_metadata.has(b):
+			continue
+		if _is_sculpture_block(b):
+			continue
+		if _is_negated_block(b):
+			continue
+		_set_block_negated(b, true)
+		changed += 1
+	return changed
+
+func sculpt_separate_selected(selected_ids: Array) -> Dictionary:
+	for r in selected_ids:
+		var b = get_block_by_id(str(r))
+		if b == null or not is_instance_valid(b) or not block_metadata.has(b):
+			continue
+		if not _is_sculpture_block(b):
+			continue
+		var meta: Dictionary = block_metadata[b]
+		var ops = meta.get("sculpture_ops", [])
+		if typeof(ops) != TYPE_ARRAY or (ops as Array).is_empty():
+			continue
+		var restored: Array = []
+		for entry in ops:
+			if typeof(entry) != TYPE_DICTIONARY:
+				continue
+			var e: Dictionary = entry
+			var bm: Dictionary = (e.get("block", {}) as Dictionary).duplicate(true)
+			if bm.is_empty():
+				continue
+			bm.erase("world_pos")
+			bm.erase("world_basis")
+			bm.erase("world_scale")
+			bm["id"] = _generate_unique_id()
+			bm["sculpt_negate"] = str(e.get("op", "union")) == "subtract"
+			bm["sculpt_role"] = "negate" if bm["sculpt_negate"] else ""
+			var nb = add_block_from_metadata(bm)
+			if nb != null:
+				restored.append(str(nb.get_meta("id", "")))
+		var old_id := str(b.get_meta("id", ""))
+		remove_block(b)
+		_sync_blocks_to_project()
+		return {"removed": old_id, "restored": restored}
+	return {}
 
 func set_camera(cam):
 	camera = cam
 
 func _sync_blocks_to_project():
+	blocks_revision += 1
+	if _bulk_sync_depth > 0:
+		return
 	# Обновляет блоки в ProjectManager (память) БЕЗ записи файла.
 	# Запись на диск происходит только в save_project() (Ctrl+S / Save),
 	# иначе каждое движение мыши перезаписывало бы файл, и «открыть проект»
 	# возвращало бы текущее состояние вместо последней сохранённой версии.
+	if project_manager == null:
+		return
+	_blocks_sync_queued = true
+	if not _blocks_sync_flush_scheduled:
+		_blocks_sync_flush_scheduled = true
+		call_deferred("_flush_blocks_to_project")
+
+# Отложенная синхронизация: несколько изменений за кадр склеиваются в одну
+# сборку полного списка блоков.
+func _flush_blocks_to_project():
+	_blocks_sync_flush_scheduled = false
+	if not _blocks_sync_queued:
+		return
+	_blocks_sync_queued = false
 	if project_manager:
 		project_manager.update_blocks(_sanitize_blocks_data(_get_all_blocks_data()))
 

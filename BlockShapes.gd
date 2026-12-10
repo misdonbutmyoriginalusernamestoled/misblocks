@@ -13,7 +13,17 @@ const SpawnBlockScript := preload("res://SpawnBlock.gd")
 const SeatBlockScript := preload("res://SeatBlock.gd")
 
 
+static var _mesh_cache: Dictionary = {}
+
 static func create_mesh(shape_name: String) -> Mesh:
+	if shape_name != "GapFill" and _mesh_cache.has(shape_name):
+		return _mesh_cache[shape_name]
+	var mesh := _build_mesh(shape_name)
+	if shape_name != "GapFill" and mesh != null:
+		_mesh_cache[shape_name] = mesh
+	return mesh
+
+static func _build_mesh(shape_name: String) -> Mesh:
 	match shape_name:
 		"Sphere":
 			var m = SphereMesh.new()
@@ -59,6 +69,8 @@ static func create_mesh(shape_name: String) -> Mesh:
 			# ЕДИНИЧНЫЙ БОКС по той же причине, что и SpawnBlock:
 			# толщина сиденья задаётся масштабом, а не формой меша.
 			return BoxMesh.new()
+		"Sculpture":
+			return BoxMesh.new()
 		_:
 			var m = BoxMesh.new()
 			m.size = Vector3(1, 1, 1)
@@ -70,7 +82,20 @@ static func create_mesh(shape_name: String) -> Mesh:
 # Wedge -> выпуклая оболочка вершин PrismMesh,
 # Torus -> тримеш низкополигонального тора (у выпуклой оболочки дырка кольца
 # залилась бы диском). Форма всегда единичного размера — масштаб даёт block.scale.
+static var _shape_cache: Dictionary = {}
+
 static func create_collision_shape(shape_name: String, mesh: Mesh = null) -> Shape3D:
+	if shape_name != "GapFill" and _shape_cache.has(shape_name):
+		var cached = _shape_cache[shape_name]
+		if cached is Shape3D:
+			return (cached as Shape3D).duplicate(true) as Shape3D
+		return cached
+	var shape := _build_collision_shape(shape_name, mesh)
+	if shape_name != "GapFill" and shape != null:
+		_shape_cache[shape_name] = shape
+	return shape
+
+static func _build_collision_shape(shape_name: String, mesh: Mesh = null) -> Shape3D:
 	match shape_name:
 		"Sphere":
 			var s = SphereShape3D.new()
@@ -90,6 +115,13 @@ static func create_collision_shape(shape_name: String, mesh: Mesh = null) -> Sha
 			var convex := wedge.create_convex_shape()
 			if convex != null:
 				return convex
+		"GapFill":
+			# Произвольная треугольная призма: точная выпуклая оболочка.
+			# mesh передаётся из блока (см. GameMain._rebuild_gap_fill_geometry).
+			if mesh != null:
+				var gap_convex := mesh.create_convex_shape()
+				if gap_convex != null:
+					return gap_convex
 		"Torus":
 			var tm = TorusMesh.new()
 			tm.rings = 24
@@ -114,6 +146,14 @@ static func create_collision_shape(shape_name: String, mesh: Mesh = null) -> Sha
 			var seat_box = BoxShape3D.new()
 			seat_box.size = Vector3.ONE
 			return seat_box
+		"Sculpture":
+			if mesh != null:
+				var sc := mesh.create_convex_shape()
+				if sc != null:
+					return sc
+			var sbox = BoxShape3D.new()
+			sbox.size = Vector3.ONE
+			return sbox
 		_:
 			pass
 	# Fallback (Cube, Capsule и неизвестные формы): единичный бокс
@@ -185,6 +225,7 @@ static func make_wedge_mesh() -> ArrayMesh:
 	var inner := Vector3(0.0, -0.25, 0.15)
 	var verts := PackedVector3Array()
 	var norms := PackedVector3Array()
+	var uvs := PackedVector2Array()
 	for t in tris:
 		var a: Vector3 = t[0]
 		var b: Vector3 = t[1]
@@ -204,6 +245,86 @@ static func make_wedge_mesh() -> ArrayMesh:
 		n = n.normalized()
 		if n.dot(outward) < 0.0:
 			n = -n
+		# UV ПО ГРАНИ. Раньше массив UV был нулевой: для материалов без
+		# трипланарной проекции (и для любых будущих) вся грань выбирала
+		# один пиксель текстуры. Строим простую планарную развёртку по
+		# доминирующей оси нормали.
+		var an := n.abs()
+		for p in [a, b, c]:
+			var uv := Vector2.ZERO
+			if an.x >= an.y and an.x >= an.z:
+				uv = Vector2(p.z, p.y)
+			elif an.y >= an.z:
+				uv = Vector2(p.x, p.z)
+			else:
+				uv = Vector2(p.x, p.y)
+			uvs.append(uv + Vector2(0.5, 0.5))
+		verts.append(a); verts.append(b); verts.append(c)
+		norms.append(n); norms.append(n); norms.append(n)
+
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = norms
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+
+# ==================== GAP FILL (треугольная призма) ====================
+#
+# points: 6 вершин — СНАЧАЛА нижний треугольник (0,1,2), затем верхний
+# (3,4,5), причём 3 = 0 + высота, 4 = 1 + высота, 5 = 2 + высота.
+#
+# Призма выпуклая, поэтому ориентацию каждой грани проверяем по центру
+# фигуры (как у клина): если нормаль треугольника смотрит внутрь, меняем
+# обход. Так меш корректен при любом порядке точек, который придёт из
+# выделения двух блоков.
+static func make_prism_mesh(points: PackedVector3Array) -> ArrayMesh:
+	var mesh := ArrayMesh.new()
+	if points.size() != 6:
+		return mesh
+	var b0 := points[0]
+	var b1 := points[1]
+	var b2 := points[2]
+	var t0 := points[3]
+	var t1 := points[4]
+	var t2 := points[5]
+	var center := Vector3.ZERO
+	for p in points:
+		center += p
+	center /= 6.0
+
+	var tris := [
+		[b0, b1, b2],
+		[t0, t1, t2],
+		[b0, b1, t1], [b0, t1, t0],
+		[b1, b2, t2], [b1, t2, t1],
+		[b2, b0, t0], [b2, t0, t2],
+	]
+
+	var verts := PackedVector3Array()
+	var norms := PackedVector3Array()
+	for t in tris:
+		var a: Vector3 = t[0]
+		var b: Vector3 = t[1]
+		var c: Vector3 = t[2]
+		var mid := (a + b + c) / 3.0
+		var outward := mid - center
+		if outward.length() < 0.000001:
+			outward = Vector3.UP
+		outward = outward.normalized()
+		var n := (b - a).cross(c - a)
+		if n.dot(outward) > 0.0:
+			# cross наружу -> для лицевой стороны Godot обход разворачиваем
+			var tmp := b
+			b = c
+			c = tmp
+			n = (b - a).cross(c - a)
+		n = n.normalized()
+		if n.dot(outward) < 0.0:
+			n = -n
 		verts.append(a); verts.append(b); verts.append(c)
 		norms.append(n); norms.append(n); norms.append(n)
 
@@ -214,6 +335,27 @@ static func make_wedge_mesh() -> ArrayMesh:
 	var uvs := PackedVector2Array()
 	uvs.resize(verts.size())
 	arrays[Mesh.ARRAY_TEX_UV] = uvs
-	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	return mesh
+
+
+# Плоские координаты 6 вершин -> PackedVector3Array. Поддерживает и
+# массив чисел [x,y,z,...], и массив Vector3 (для снимков в памяти).
+static func points_from_flat(raw) -> PackedVector3Array:
+	var out := PackedVector3Array()
+	if raw == null:
+		return out
+	if typeof(raw) == TYPE_PACKED_VECTOR3_ARRAY:
+		return raw
+	if typeof(raw) != TYPE_ARRAY:
+		return out
+	if (raw as Array).size() == 6 and typeof(raw[0]) == TYPE_VECTOR3:
+		for v in raw:
+			out.append(v)
+		return out
+	var flat: Array = raw
+	if flat.size() != 18:
+		return out
+	for i in range(0, 18, 3):
+		out.append(Vector3(float(flat[i]), float(flat[i + 1]), float(flat[i + 2])))
+	return out

@@ -14,9 +14,26 @@ var json_path = ""
 var highlight_path = ""
 var last_write_time = 0
 
+## Путь к sidecar-файлу выделения для проекта.
+##
+## Раньше его получали через path.replace(".json", ".highlight.json").
+## Для .mbproj замена не срабатывала, путь highlight совпадал с путём
+## проекта — и выбор/снятие выделения писали строку CLEAR прямо в файл
+## мира. Именно так .mbproj превращался в 5-байтовый «CLEAR».
+static func project_highlight_path(project_path: String) -> String:
+	if project_path.is_empty():
+		return ""
+	return project_path.get_basename() + ".highlight.json"
+
 func init(json_p: String, highlight_p: String):
 	json_path = json_p
-	highlight_path = highlight_p
+	# ЖЁСТКАЯ ЗАЩИТА: highlight не может быть тем же файлом, что и проект.
+	# Даже если вызывающий код передал неверный путь, мир не должен
+	# оказаться перезаписан служебной строкой.
+	if highlight_p.is_empty() or highlight_p == json_p:
+		highlight_path = project_highlight_path(json_p)
+	else:
+		highlight_path = highlight_p
 
 # ==================== ЗАГРУЗКА JSON (по переданному пути) ====================
 func load_json_file(file_path: String) -> Dictionary:
@@ -38,6 +55,21 @@ func load_json_file(file_path: String) -> Dictionary:
 	
 	var data = JSON.parse_string(content)
 	if typeof(data) != TYPE_DICTIONARY and typeof(data) != TYPE_ARRAY:
+		# ПОВРЕЖДЁННЫЙ ПРОЕКТ.
+		#
+		# Старый баг highlight-пути мог заменить .mbproj строкой CLEAR.
+		# Если рядом лежит .bak (он создаётся перед каждым сохранением),
+		# поднимаем мир оттуда, а не показываем пустую сцену. Сам файл не
+		# трогаем: при следующем сохранении он будет записан заново.
+		var backup_path := file_path + ".bak"
+		if FileAccess.file_exists(backup_path):
+			var backup_text := FileAccess.get_file_as_string(backup_path)
+			var backup_data = JSON.parse_string(backup_text)
+			if typeof(backup_data) == TYPE_DICTIONARY or typeof(backup_data) == TYPE_ARRAY:
+				print("♻️ Damaged project recovered from backup: ", backup_path)
+				if typeof(backup_data) == TYPE_ARRAY:
+					return {"blocks": backup_data}
+				return backup_data
 		print("Invalid JSON format: ", file_path)
 		return {}
 	
@@ -149,6 +181,10 @@ func save_json_file(file_path: String, data: Dictionary) -> bool:
 
 # ==================== ЗАПИСЬ HIGHLIGHT ====================
 func write_highlight(content: String) -> bool:
+	# Последняя линия обороны перед записью: служебные данные выделения
+	# никогда не должны попасть в сам проект (.json/.mbproj).
+	if json_path != "" and highlight_path == json_path:
+		highlight_path = project_highlight_path(json_path)
 	if highlight_path == "":
 		return false
 	

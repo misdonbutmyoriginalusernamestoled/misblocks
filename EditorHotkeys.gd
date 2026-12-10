@@ -168,10 +168,38 @@ func _lock_camera() -> void:
 	if ui != null and ui.has_method("_lock_camera_wasd"):
 		ui._lock_camera_wasd()
 
+func _game_main() -> Node:
+	if ui != null and ui.has_method("_get_game_main"):
+		return ui._get_game_main() as Node
+	var conn = _connector()
+	if conn != null and conn.has_method("get_game_main"):
+		return conn.get_game_main() as Node
+	return null
+
+func _selected_script_id() -> String:
+	if ui == null:
+		return ""
+	var ex = ui.get("my_explorer")
+	if ex != null and is_instance_valid(ex) and ex.has_method("get_selected_script_id"):
+		return str(ex.get_selected_script_id())
+	return ""
+
 # Ctrl+C: блок внутри Model/Group копирует МОДЕЛЬ целиком, иначе выделение.
 func _do_copy(selected: String) -> void:
 	var ops := _ops()
 	if ops == null:
+		return
+	# Скрипт, выделенный в Explorer: копируем скрипт.
+	var sid := _selected_script_id()
+	if sid != "":
+		_call("_on_script_copy", sid)
+		return
+	# Явно выделенный блок в Explorer (строка блока) — копируем блок,
+	# даже если включён режим Whole Model. Иначе Ctrl+C по блоку внутри
+	# модели копировал всю модель.
+	var bids: Array = ops.selected_block_ids()
+	if not bids.is_empty():
+		ops.copy_selection(str(bids[0]), bids)
 		return
 	var eid: String = ops.selected_entity_id()
 	if eid != "":
@@ -183,6 +211,14 @@ func _do_cut(selected: String) -> void:
 	var ops := _ops()
 	if ops == null:
 		return
+	var sid := _selected_script_id()
+	if sid != "":
+		_call("_on_script_cut", sid)
+		return
+	var bids: Array = ops.selected_block_ids()
+	if not bids.is_empty():
+		ops.cut_selection(str(bids[0]), bids)
+		return
 	var eid: String = ops.selected_entity_id()
 	if eid != "":
 		ops.cut_model(eid)
@@ -192,6 +228,20 @@ func _do_cut(selected: String) -> void:
 func _do_duplicate(selected: String) -> void:
 	var ops := _ops()
 	if ops == null:
+		return
+	var sid := _selected_script_id()
+	if sid != "":
+		_call("_on_script_duplicate", sid)
+		return
+	# Несколько выделенных моделей из вьюпорта: каждая копия — отдельная
+	# модель верхнего уровня, а не новые блоки внутри старых.
+	var entity_ids: Array = ops.selected_entity_ids()
+	if not entity_ids.is_empty():
+		ops.duplicate_models(entity_ids)
+		return
+	var bids: Array = ops.selected_block_ids()
+	if not bids.is_empty():
+		ops.duplicate_selection(str(bids[0]), bids)
 		return
 	var eid: String = ops.selected_entity_id()
 	if eid != "":
@@ -239,10 +289,18 @@ func _rotate_selection(deg_x: float, deg_y: float, deg_z: float) -> void:
 	if ui != null and ui.has_method("_rotate_selection_by"):
 		ui._rotate_selection_by(ids, deg_x, deg_y, deg_z)
 
-# Ctrl+V: приоритет у модели из буфера сущностей, иначе блок.
+# Ctrl+V: скрипт/модель/блок по приоритету буфера и текущему выбору.
 func _do_paste() -> void:
 	var ops := _ops()
 	if ops == null:
+		return
+	var gm = _game_main()
+	if gm != null and gm.has_method("has_script_clipboard") and gm.has_script_clipboard():
+		var parent_id := ""
+		var sid := _selected_script_id()
+		if sid != "" and gm.has_method("get_script_by_id"):
+			parent_id = str(gm.get_script_by_id(sid).get("ParentId", ""))
+		_call("_on_script_paste", parent_id)
 		return
 	if ops.has_model_in_clipboard():
 		ops.paste_model()
@@ -250,6 +308,12 @@ func _do_paste() -> void:
 		_call("_on_block_paste")
 
 func _do_remove(selected: String) -> void:
+	# СНАЧАЛА — выбор в Explorer: он знает ТИП каждого выбранного элемента
+	# (скрипт/сущность/блок). Без этого Delete по дочернему скрипту или
+	# модели уходил в выделение 3D и не удалял то, что выбрано в дереве.
+	if ui != null and ui.has_method("_delete_from_explorer"):
+		if ui._delete_from_explorer():
+			return
 	var ops := _ops()
 	if ops == null:
 		return

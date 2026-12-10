@@ -51,7 +51,7 @@ func create_sky():
 	# Солнце
 	var sun = DirectionalLight3D.new()
 	sun.rotation = Vector3(-45, 45, 0)
-	sun.shadow_enabled = true
+	sun.shadow_enabled = Atmosphere.shadows_on()
 	add_child(sun)
 	
 	print("--- PERFECT GRADIENT (no errors) ---")

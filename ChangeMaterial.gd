@@ -53,7 +53,7 @@ func set_material_for_selection(mat_name: String) -> int:
 func set_material_by_id(block_id: String, mat_name: String) -> bool:
 	if not _validate(mat_name):
 		return false
-	var b := _block_by_id(block_id)
+	var b = _block_by_id(block_id)
 	if b == null:
 		print("🎨 Block not found: ", block_id)
 		return false
@@ -151,13 +151,10 @@ func _apply_direct(block: MeshInstance3D, mat_name: String) -> void:
 		# Непрозрачный блок: обычный материал с записью в буфер глубины,
 		# иначе задние грани просвечивают сквозь передние.
 		mat.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
-	# Wedge (PrismMesh) требует двустороннего рендера — у него перевёрнуты
-	# нормали. Остальные фигуры замкнуты и рисуются обычным culling.
-	var shape := str(block.get_meta("name", "Cube"))
-	if shape == "Wedge":
-		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	else:
-		mat.cull_mode = BaseMaterial3D.CULL_BACK
+	# Wedge теперь имеет корректно замкнутый меш и наружные нормали —
+	# двусторонний рендер не нужен и давал «светящиеся» грани в темноте
+	# (внутренние поверхности подсвечивались с обратной нормалью).
+	mat.cull_mode = BaseMaterial3D.CULL_BACK
 	var out: Material = Materials.apply(mat, mat_name, block.scale)
 	block.set_surface_override_material(0, out)
 
@@ -172,7 +169,7 @@ func _selected_blocks() -> Array:
 		var ids: Array = conn.get_multi_selection()
 		if not ids.is_empty():
 			for bid in ids:
-				var b := _block_by_id(str(bid))
+				var b = _block_by_id(str(bid))
 				if b != null:
 					out.append(b)
 			return out

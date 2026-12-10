@@ -200,9 +200,9 @@ func _build_general():
 
 	# ---- UI Scale ----
 	#
-	# Переключатель масштаба интерфейса. Нужен прежде всего на Windows:
-	# авто-режим там всегда 100%, а на 4K-экране интерфейс может быть
-	# мелким. Значение сохраняется и применяется сразу, без перезапуска.
+	# Переключатель масштаба интерфейса. По умолчанию 100%; авто по DPI
+	# остаётся отдельным вариантом. Значение сохраняется и применяется
+	# сразу, без перезапуска.
 	var ui_row := HBoxContainer.new()
 	ui_row.add_theme_constant_override("separation", 6)
 
@@ -224,14 +224,16 @@ func _build_general():
 	ui_dd.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
 	ui_dd.add_theme_color_override("font_hover_color", Stylesheet.BUTTON_TEXT_HOVER)
 	ui_dd.add_theme_font_size_override("font_size", 11)
-	var ui_values := [0.0, 1.0, 1.25, 1.5, 1.75, 2.0]
+	var ui_values := [Settings.UI_SCALE_AUTO, 1.0, 1.25, 1.5, 1.75, 2.0]
 	var ui_names := ["Auto (system)", "100%", "125%", "150%", "175%", "200%"]
 	for n in ui_names:
 		ui_dd.add_item(n)
 	var cfg_scale := Settings.ui_scale
-	var ui_idx := 0
-	if cfg_scale > 0.0:
-		for i in range(ui_values.size()):
+	var ui_idx := 1
+	if cfg_scale < 0.0:
+		ui_idx = 0
+	else:
+		for i in range(1, ui_values.size()):
 			if absf(ui_values[i] - cfg_scale) < 0.01:
 				ui_idx = i
 				break
@@ -244,7 +246,7 @@ func _build_general():
 	_content.add_child(ui_row)
 
 	var ui_hint := Label.new()
-	ui_hint.text = "Scales panels, fonts and toolbars. 3D stays full resolution."
+	ui_hint.text = "Default 100%. Scales panels, fonts and toolbars; 3D stays full resolution."
 	ui_hint.add_theme_font_size_override("font_size", 10)
 	ui_hint.add_theme_color_override("font_color", Color(0.65, 0.65, 0.65))
 	_content.add_child(ui_hint)

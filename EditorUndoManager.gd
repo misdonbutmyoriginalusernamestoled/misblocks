@@ -7,6 +7,11 @@ const UndoHistory = preload("res://UndoHistory.gd")
 
 var builder: Node = null
 var _crash_guard: Node = null
+# Последняя запись аварийного бэкапа мира (мс). Раньше бэкап писался
+# СИНХРОННО на каждое действие: чем больше блоков, тем дольше висела
+# программа при добавлении/изменении объекта. Теперь — не чаще раза в 20 с.
+var _last_backup_msec: int = -1000000
+const BACKUP_MIN_INTERVAL_MS := 20000
 
 func _init(p_builder: Node = null) -> void:
 	builder = p_builder
@@ -46,18 +51,53 @@ func setup_crash_guard() -> void:
 	print("🛡️ Crash guard active: ", used)
 
 func push_undo(label: String = "") -> void:
-	dump_world_backup(label)
-	UndoHistory.force_close(current_world_snapshot())
-	if undo_snapshot_now("begin", label):
-		print("↩️ Undo begin: ", label)
-
-func dump_world_backup(label: String) -> void:
-	var gm = _get_game_main()
-	if gm == null or not gm.has_method("get_world_snapshot"):
-		return
-	var snap: Dictionary = gm.get_world_snapshot()
+	# ОДИН снимок мира на действие.
+	#
+	# Раньше здесь было ТРИ полных копии мира (dump_world_backup,
+	# current_world_snapshot и undo_snapshot_now) плюс ещё одна в
+	# finish_undo. При 200+ блоках это заметно подвешивало редактор, а на
+	# больших проектах забивало память/своп.
+	var snap: Dictionary = current_world_snapshot()
 	if snap.is_empty():
 		return
+	# Бэкап на диск — не чаще раза в BACKUP_MIN_INTERVAL_MS.
+	dump_world_backup(label, snap)
+	UndoHistory.force_close(snap)
+	# Глубина истории зависит от размера мира: 50 полных копий большого
+	# проекта — это сотни мегабайт. Для крупных миров храним меньше шагов.
+	var n := 0
+	var arr = snap.get("blocks", [])
+	if typeof(arr) == TYPE_ARRAY:
+		n = (arr as Array).size()
+	UndoHistory.set_max_depth(_depth_for_blocks(n))
+	UndoHistory.begin(label, snap)
+	print("↩️ Undo begin: ", label)
+
+# Разумная глубина истории под размер мира: каждый шаг хранит ДВА полных
+# снимка. Ограничиваем суммарный объём памяти, чтобы редактор не уходил
+# в своп и не зависал на больших проектах.
+func _depth_for_blocks(n: int) -> int:
+	if n > 2000:
+		return 6
+	if n > 1000:
+		return 10
+	if n > 500:
+		return 16
+	if n > 200:
+		return 25
+	return 50
+
+func dump_world_backup(label: String, snap: Dictionary = {}) -> void:
+	if snap.is_empty():
+		snap = current_world_snapshot()
+	if snap.is_empty():
+		return
+	# ТРОТТЛИНГ: полноценный JSON всего мира на каждое действие — самая
+	# дорогая синхронная операция при добавлении объектов. Пишем редко.
+	var now := Time.get_ticks_msec()
+	if now - _last_backup_msec < BACKUP_MIN_INTERVAL_MS:
+		return
+	_last_backup_msec = now
 	var n := (snap.get("blocks", []) as Array).size() if typeof(snap.get("blocks", [])) == TYPE_ARRAY else 0
 	if n == 0:
 		return
@@ -72,6 +112,7 @@ func dump_world_backup(label: String) -> void:
 		return
 	var data := {
 		"meta": {"name": "undo_backup (" + label + ")"},
+		"project_path": str(_get_game_main().get_project_path()) if _get_game_main() != null and _get_game_main().has_method("get_project_path") else "",
 		"blocks": snap.get("blocks", []),
 		"entities": snap.get("entities", []),
 		"scripts": snap.get("scripts", [])
@@ -107,6 +148,12 @@ func undo_last() -> void:
 	var gm = _get_game_main()
 	if gm == null or not gm.has_method("restore_world_snapshot"):
 		return
+	# Если шаг ещё открыт (например, Ctrl+Z нажали сразу после драга, до
+	# отпускания мыши), сначала фиксируем его текущим состоянием. Иначе
+	# begin_restore()/end_restore() молча выбросили бы «до», и отменять
+	# было бы нечего.
+	if UndoHistory.has_pending():
+		UndoHistory.force_close(current_world_snapshot())
 	if not UndoHistory.can_undo():
 		print("↩️ Nothing to undo")
 		return
@@ -114,7 +161,7 @@ func undo_last() -> void:
 	var snap := UndoHistory.undo()
 	UndoHistory.end_restore()
 	if snap.is_empty() or not snap.has("blocks"):
-		print("⚠️ Undo: снимок пуст или без блоков — мир не тронут")
+		print("⚠️ Undo: snapshot is empty or has no blocks — world untouched")
 		return
 	var n_snap := (snap.get("blocks", []) as Array).size()
 	var n_live: int = 0
@@ -124,9 +171,9 @@ func undo_last() -> void:
 		if typeof(lb) == TYPE_ARRAY:
 			n_live = (lb as Array).size()
 	if n_snap == 0 and n_live > 0:
-		print("🛑 UNDO BLOCKED: в снимке 0 блоков, а в сцене ", n_live, ". Мир НЕ тронут.")
+		print("🛑 UNDO BLOCKED: snapshot has 0 blocks, but the scene has ", n_live, ". The world was NOT touched.")
 		return
-	print("↩️ Undo: восстанавливаю ", n_snap, " блоков (сейчас ", n_live, ")")
+	print("↩️ Undo: restoring ", n_snap, " blocks (currently ", n_live, ")")
 	gm.restore_world_snapshot(snap)
 	resync_after_restore(_ensure_connector())
 	print("↩️ Undo (", UndoHistory.debug_info(), ")")
@@ -135,6 +182,8 @@ func redo_last() -> void:
 	var gm = _get_game_main()
 	if gm == null or not gm.has_method("restore_world_snapshot"):
 		return
+	if UndoHistory.has_pending():
+		UndoHistory.force_close(current_world_snapshot())
 	if not UndoHistory.can_redo():
 		print("↪️ Nothing to redo")
 		return
@@ -142,7 +191,7 @@ func redo_last() -> void:
 	var snap := UndoHistory.redo()
 	UndoHistory.end_restore()
 	if snap.is_empty() or not snap.has("blocks"):
-		print("⚠️ Redo: снимок пуст или без блоков — мир не тронут")
+		print("⚠️ Redo: snapshot is empty or has no blocks — world untouched")
 		return
 	gm.restore_world_snapshot(snap)
 	resync_after_restore(_ensure_connector())

@@ -27,10 +27,15 @@ var resize_handles = []
 var dragging_handle = null
 var drag_start_pos = Vector3.ZERO
 var drag_axis = Vector3.ZERO
+# Та же ось ручки, но в ЛОКАЛЬНОЙ системе блока. По ней меняется scale,
+# когда блок повёрнут (у клина RotY=90° мировая X — это локальная Z).
+var drag_local_axis = Vector3.ZERO
 var drag_block = null
 var drag_block_initial_scale = Vector3.ZERO
 var drag_block_initial_pos = Vector3.ZERO
 var is_dragging = false
+# Открыт ли шаг истории именно этого ресайза (ровно один commit на драг).
+var _undo_step_open := false
 # ---- ЗАЩИТА ОТ СЛУЧАЙНОГО ДРАГА ----
 # Раньше ресайз начинался СРАЗУ при клике по ручке: малейшее движение мыши
 # меняло размер блока. Теперь между кликом и изменением размера есть порог
@@ -51,10 +56,22 @@ var entity_id := ""
 var entity_members: Array = []
 var entity_from_scale: Dictionary = {}
 var entity_from_pos: Dictionary = {}
+# Полуразмер и центр модели НА СТАРТЕ драга: от них считаем коэффициент,
+# чтобы модель росла плавно и ровно на столько, на сколько ушла мышь.
+var entity_initial_half := Vector3.ONE
+var entity_initial_center := Vector3.ZERO
 
 var drag_plane = Plane()
 
 const LAYER_HANDLES = 8
+# Базовый радиус сферы ручки при масштабе 1.0. Экранный размер задаётся
+# в _update_handles_scale: радиус = расстояние × размер пикселя × HANDLE_PIXELS.
+const HANDLE_BASE_RADIUS := 0.11
+# Желаемый радиус ручки на экране в пикселях. Постоянный на любой дистанции.
+const HANDLE_PIXELS := 7.0
+# Отступ ручки от грани/ребра блока (в метрах). Одна константа на создание
+# и на обновление ручек, иначе они «прыгают» в момент начала драга.
+const HANDLE_OFFSET := 0.06
 var grid_snap = 0.5
 var grid_snap_enabled = true
 var handle_scale_distance = 10.0
@@ -118,7 +135,7 @@ func _create_resize_handles(block):
 	# 0.12 по высоте, и ручка по Y улетала на полметра выше блока.
 	_create_resize_handles_at(block.position,
 		_mesh_size(block) * block.scale / 2.0,
-		block.global_transform.basis.orthonormalized())
+		block.global_transform.basis.orthonormalized(), block)
 
 # Ручки ресайза В ЦЕНТРЕ МОДЕЛИ (общий AABB всех её блоков).
 #
@@ -126,7 +143,7 @@ func _create_resize_handles(block):
 # поэтому ручки висели на первом блоке, а не по центру. И ресайз модели
 # не работал: он тянет ОДИН блок, а не всю модель.
 func _create_resize_handles_for_center(center: Vector3, half: Vector3,
-		anchor_block = null) -> void:
+		anchor_block = null, single_block: bool = false) -> void:
 	_remove_resize_handles()
 	if not camera:
 		return
@@ -136,10 +153,16 @@ func _create_resize_handles_for_center(center: Vector3, half: Vector3,
 	var basis := Basis.IDENTITY
 	if anchor_block != null and is_instance_valid(anchor_block):
 		basis = anchor_block.global_transform.basis.orthonormalized()
-	_create_resize_handles_at(center, half, basis)
+	# single_block: выбран ОДИН блок (а не модель из многих). Только тогда
+	# имеет смысл ставить ручки клина на его реальные грани.
+	_create_resize_handles_at(center, half, basis,
+			anchor_block if single_block else null)
 
 # Общая часть: расставляет 6 ручек по граням AABB с центром pos и полуразмером half.
-func _create_resize_handles_at(pos: Vector3, half: Vector3, basis: Basis) -> void:
+# block задан только для ОДИНОЧНОГО блока — тогда у клина ручки встают на его
+# реальные грани. Для модели (block = null) используется общий AABB.
+func _create_resize_handles_at(pos: Vector3, half: Vector3, basis: Basis,
+		block = null) -> void:
 	var arrow_material_red = _create_handle_material(Color.RED)
 	var arrow_material_green = _create_handle_material(Color.GREEN)
 	var arrow_material_blue = _create_handle_material(Color.BLUE)
@@ -170,7 +193,8 @@ func _create_resize_handles_at(pos: Vector3, half: Vector3, basis: Basis) -> voi
 	for i in range(6):
 		var axis = directions[i]
 		var mat = materials[i]
-		var handle = _create_single_handle(axis, mat, pos, half, scale_factor, size_multiplier, basis)
+		var handle = _create_single_handle(axis, mat, pos, half, scale_factor,
+				size_multiplier, basis, block)
 		resize_handles.append(handle)
 
 # Найти блок по id среди блоков родителя (для ресайза модели).
@@ -191,16 +215,75 @@ func _recenter_handles_for_entity() -> void:
 	var c := anchored_center
 	var h := anchored_half
 	if entity_id != "" and not entity_members.is_empty():
-		var acc := Vector3.ZERO
-		var n := 0
+		# Центр и полуразмер — по ФАКТИЧЕСКОМУ AABB всех блоков модели,
+		# в мировых координатах. Раньше центр считался как среднее позиций:
+		# у модели с несимметричными деталями ручки уезжали с габарита.
+		var min_p := Vector3.ZERO
+		var max_p := Vector3.ZERO
+		var started := false
 		for bid in entity_members:
 			var b = _find_block(str(bid))
-			if b != null and is_instance_valid(b):
-				acc += b.position
-				n += 1
-		if n > 0:
-			c = acc / n
+			if b == null or not is_instance_valid(b):
+				continue
+			var s: Vector3 = b.get_aabb().size * b.scale
+			var p: Vector3 = b.global_position
+			if not started:
+				min_p = p - s * 0.5
+				max_p = p + s * 0.5
+				started = true
+			else:
+				min_p = min_p.min(p - s * 0.5)
+				max_p = max_p.max(p + s * 0.5)
+		if started:
+			c = (min_p + max_p) * 0.5
+			h = (max_p - min_p) * 0.5
 	_create_resize_handles_for_center(c, h, anchored_block)
+
+# Фактический AABB модели по её блокам (мировые координаты).
+# Возвращает {"center": Vector3, "half": Vector3} либо {}.
+func _entity_bounds() -> Dictionary:
+	if entity_members.is_empty():
+		return {}
+	var mn := Vector3.ZERO
+	var mx := Vector3.ZERO
+	var started := false
+	for bid in entity_members:
+		var b = _find_block(str(bid))
+		if b == null or not is_instance_valid(b):
+			continue
+		var s: Vector3 = b.get_aabb().size * b.scale
+		var p: Vector3 = b.global_position
+		if not started:
+			mn = p - s * 0.5
+			mx = p + s * 0.5
+			started = true
+		else:
+			mn = mn.min(p - s * 0.5)
+			mx = mx.max(p + s * 0.5)
+	if not started:
+		return {}
+	return {"center": (mn + mx) * 0.5, "half": (mx - mn) * 0.5}
+
+
+# Двигает УЖЕ СОЗДАННЫЕ ручки под новый центр/полуразмер, не пересоздавая
+# их. Пересоздание сбрасывает состояние драга, поэтому во время
+# перетаскивания модели используем именно этот метод.
+func _update_handles_at_center(center: Vector3, half: Vector3) -> void:
+	if resize_handles.is_empty():
+		return
+	var basis := Basis.IDENTITY
+	if anchored_block != null and is_instance_valid(anchored_block):
+		basis = anchored_block.global_transform.basis.orthonormalized()
+	var directions = [
+		Vector3.RIGHT, Vector3.LEFT,
+		Vector3.UP, Vector3.DOWN,
+		Vector3.FORWARD, Vector3.BACK
+	]
+	for i in range(mini(resize_handles.size(), directions.size())):
+		var handle = resize_handles[i]
+		if handle != null and is_instance_valid(handle):
+			var offset = _handle_offset(directions[i], half, basis, null)
+			handle.position = center + basis * offset
 
 func _remove_resize_handles():
 	for handle in resize_handles:
@@ -213,6 +296,7 @@ func _remove_resize_handles():
 	is_dragging = false
 	dragging_handle = null
 	drag_block = null
+	drag_local_axis = Vector3.ZERO
 	# МЕТКУ РАЗМЕРА УДАЛЯЕМ ПОЛНОСТЬЮ, а не прячем.
 	#
 	# Раньше здесь вызывался только _hide_size_label(): метка становилась
@@ -238,12 +322,62 @@ func _create_xray_handle_material(color):
 	mat.render_priority = 15
 	return mat
 
-func _create_single_handle(axis, mat, block_pos, half, scale_factor, size_multiplier = 1.0, basis = Basis()):
+# Смещение ручки от центра блока для оси dir (единичный вектор).
+#
+# Для обычных форм ручка стоит у грани AABB. У клина (Wedge) AABB включает
+# ПУСТОЕ пространство: верх и передняя часть коробки пустые, поэтому ручки
+# «+Y» и «-Z» висели в воздухе далеко от самого клина — было непонятно, что
+# тянуть, и вместо ресайза пользователь хватал сам блок (то есть двигал его).
+#
+# Для клина ставим ручки на РЕАЛЬНЫЕ видимые грани и рёбра:
+#   ±X — центры боковых треугольников;
+#   +Y — верхняя задняя кромка;
+#   -Y — нижняя грань;
+#   +Z — задняя вертикальная стенка;
+#   -Z — передняя нижняя кромка (острие клина).
+func _handle_offset(dir: Vector3, half: Vector3, basis: Basis, block = null) -> Vector3:
+	# ФИКСИРОВАННЫЙ ОТСТУП ОТ ГРАНИ.
+	#
+	# Раньше он зависел от размера блока (min_half * 0.4). При ресайзе
+	# min_half менялся каждый кадр, и ручки «ползли» к грани или от неё —
+	# выглядело как постоянное изменение расстояния. Теперь отступ
+	# постоянный (6 см), как у куба.
+	var off: float = HANDLE_OFFSET
+	# Мировая ось ручки переводится в ЛОКАЛЬНУЮ ось блока. Иначе у
+	# повёрнутого блока (клин с RotY=90°) ручка «+X» вставала на
+	# локальную +X (то есть на мировую -Z), а масштаб менялся по другой
+	# оси — ручки и ресайз расходились.
+	var local_dir: Vector3 = _principal_axis(basis.inverse() * dir)
+	var is_wedge: bool = block != null and is_instance_valid(block) \
+			and str(block.get_meta("type", "")) == "Wedge"
+	if not is_wedge:
+		return (half + Vector3(off, off, off)) * local_dir
+
+	if local_dir.x != 0.0:
+		# Центр бокового треугольника: y = -h/3, z = +h/3.
+		return Vector3(local_dir.x * (half.x + off), -half.y / 3.0, half.z / 3.0)
+	if local_dir.y > 0.0:
+		# Верхняя задняя кромка (единственное место, где клин достаёт до +Y).
+		return Vector3(0.0, half.y + off, half.z)
+	if local_dir.y < 0.0:
+		# Центр нижней грани.
+		return Vector3(0.0, -half.y - off, 0.0)
+	if local_dir.z > 0.0:
+		# Центр задней стенки.
+		return Vector3(0.0, 0.0, half.z + off)
+	# Передняя нижняя кромка.
+	return Vector3(0.0, -half.y, -half.z - off)
+
+
+func _create_single_handle(axis, mat, block_pos, half, scale_factor, size_multiplier = 1.0, basis = Basis(), block = null):
 	var handle = StaticBody3D.new()
 	handle.input_ray_pickable = true
 	handle.collision_layer = LAYER_HANDLES
 	handle.collision_mask = 0
-	handle.scale = Vector3(scale_factor, scale_factor, scale_factor)
+	# Масштаб ноды НЕ трогаем: размер ручки пересчитывается каждый кадр
+	# по расстоянию до камеры (см. _update_handles_scale), чтобы на экране
+	# она всегда была одного размера.
+	handle.scale = Vector3.ONE
 	
 	var dir = Vector3.ZERO
 	if axis.x != 0:
@@ -253,14 +387,13 @@ func _create_single_handle(axis, mat, block_pos, half, scale_factor, size_multip
 	elif axis.z != 0:
 		dir = Vector3(0, 0, sign(axis.z))
 	
-	# РАЗМЕР РУЧКИ.
+	# БАЗОВЫЙ РАЗМЕР РУЧКИ.
 	#
-	# Было 0.30 м радиуса — это 0.6 м в диаметре, больше половины куба
-	# 1x1x1. Ручки выглядели «жирными шарами» и закрывали сам блок.
-	#
-	# Теперь 0.11 м (диаметр 0.22 м) — примерно пятая часть куба: ручку
-	# хорошо видно и удобно тянуть, но блок остаётся читаемым.
-	var sphere_size: float = 0.11 * size_multiplier
+	# 0.11 м при масштабе 1.0. Реальный экранный размер задаётся в
+	# _update_handles_scale: радиус = расстояние × размер пикселя ×
+	# HANDLE_PIXELS. Поэтому вблизи ручка маленькая, а вдали крупная —
+	# на экране она всегда одинаковая и по ней всегда можно попасть.
+	var sphere_size: float = 0.11
 	var sphere = MeshInstance3D.new()
 	sphere.mesh = SphereMesh.new()
 	sphere.mesh.radius = sphere_size
@@ -276,18 +409,11 @@ func _create_single_handle(axis, mat, block_pos, half, scale_factor, size_multip
 	xray_sphere.mesh.surface_set_material(0, xray_mat)
 	xray_sphere.position = sphere.position
 	xray_sphere.scale = Vector3(1.02, 1.02, 1.02)
+	xray_sphere.set_meta("is_xray", true)
 	handle.add_child(xray_sphere)
 	
 	var shape = CollisionShape3D.new()
 	var col_sphere = SphereShape3D.new()
-	# ХИТБОКС РУЧКИ = ВИДИМАЯ СФЕРА.
-	#
-	# Раньше радиус был sphere_size * 2.0 (0.6 м), а ручка стоит у ГРАНИ
-	# блока — огромный шар перекрывал сам блок, клик по блоку попадал в
-	# ручку, и выделение работало только рамкой.
-	#
-	# Теперь хитбокс точно по сфере: попасть легко, а клики по блоку
-	# проходят мимо.
 	col_sphere.radius = sphere_size
 	shape.shape = col_sphere
 	shape.position = dir * 0.0
@@ -299,7 +425,8 @@ func _create_single_handle(axis, mat, block_pos, half, scale_factor, size_multip
 	# блока и зрительно раздували габарит. Теперь 0.06 м: сфера сидит
 	# прямо на грани (её радиус 0.11, значит примерно половина выступает
 	# наружу, половина накрывает грань).
-	var offset = (half + Vector3(0.06, 0.06, 0.06)) * dir
+	# Для клина смещение считается по его реальным граням (см. _handle_offset).
+	var offset = _handle_offset(dir, half, basis, block)
 	# Ручка крепится к ЛОКАЛЬНОЙ грани блока (учитываем его поворот)
 	handle.position = block_pos + basis * offset
 	parent.add_child(handle)
@@ -309,6 +436,11 @@ func _create_single_handle(axis, mat, block_pos, half, scale_factor, size_multip
 	# Базовый цвет: подсветка задаёт цвет ЯВНО от него, а не домножением —
 	# иначе повторные вызовы накапливали затемнение.
 	handle.set_meta("base_color", mat.albedo_color)
+	# СРАЗУ СТАВИМ ЭКРАННЫЙ РАЗМЕР.
+	#
+	# Без этого первый кадр ручка жила с базовым радиусом 0.11 м и вблизи
+	# выглядела огромной, пока _process не пересчитает её.
+	_apply_handle_radius(handle, _screen_handle_radius(handle.global_position))
 	
 	return handle
 
@@ -344,16 +476,24 @@ func try_grab_handle():
 			selected_id = parent.get_selected_id()
 		
 		# --- МОДЕЛЬ ЦЕЛИКОМ ---
-		# Если выбранный блок входит в Model/Group (больше одного блока),
-		# ресайз тянет ВСЮ модель: ручки стоят по центру, а размер и позиции
-		# пересчитываются для всех членов. Логика членства — как в MoveTool.
+		# Ресайз всей модели включается ТОЛЬКО когда выбрана сама модель
+		# (строка сущности в Explorer или Whole Model во вьюпорте). Если
+		# выбран дочерний блок — тянем только его, даже если он входит в
+		# Model/Group. Раньше здесь проверялось просто «у блока есть
+		# родительская модель», из-за чего ЛЮБОЙ дочерний блок растягивал
+		# всю модель.
 		var gm = parent.get_game_main() if parent and parent.has_method("get_game_main") else null
 		entity_id = ""
 		entity_members.clear()
 		entity_from_scale.clear()
 		entity_from_pos.clear()
-		if gm and gm.has_method("get_root_entity_id"):
+		var whole_model := false
+		if parent != null and parent.has_method("is_whole_model_selection"):
+			whole_model = bool(parent.is_whole_model_selection(selected_id))
+		if whole_model and gm and gm.has_method("get_root_entity_id"):
 			var root := str(gm.get_root_entity_id(selected_id))
+			if root == "" and gm.has_method("_is_entity_id") and bool(gm._is_entity_id(selected_id)):
+				root = selected_id
 			if root != "" and gm.has_method("get_entity_member_ids"):
 				var members: Array = gm.get_entity_member_ids(root)
 				if members.size() > 1:
@@ -366,6 +506,30 @@ func try_grab_handle():
 							# мировой, смешивать системы нельзя.
 							entity_from_scale[str(b.get_meta("id"))] = b.scale
 							entity_from_pos[str(b.get_meta("id"))] = b.global_position
+
+		# --- МУЛЬТИВЫБОР БЕЗ МОДЕЛИ ---
+		#
+		# Если выделено несколько отдельных блоков (Ctrl+клик во вьюпорте
+		# или в Explorer), ручки стоят по общему центру группы. Раньше
+		# тянулся только ОДИН блок (selected_id), потому что entity_id
+		# оставался пустым. Теперь вся группа масштабируется как модель.
+		if entity_id == "" and parent != null and parent.has_method("get_multi_selection"):
+			var multi: Array = parent.get_multi_selection()
+			var members: Array = []
+			for mid in multi:
+				var s_mid := str(mid)
+				if s_mid == "" or s_mid.begins_with("E:"):
+					continue
+				if not members.has(s_mid):
+					members.append(s_mid)
+			if members.size() > 1:
+				entity_id = "__multi__"
+				entity_members = members
+				for b in parent.get_blocks():
+					if is_instance_valid(b) and b.has_meta("id") \
+							and members.has(str(b.get_meta("id"))):
+						entity_from_scale[str(b.get_meta("id"))] = b.scale
+						entity_from_pos[str(b.get_meta("id"))] = b.global_position
 		
 		# Блок-представитель для расчёта драга.
 		#
@@ -391,6 +555,8 @@ func try_grab_handle():
 		
 		drag_block_initial_scale = drag_block.scale
 		drag_block_initial_pos = drag_block.position
+		entity_initial_half = anchored_half
+		entity_initial_center = anchored_center
 		
 		# Плоскость перетаскивания должна быть ПАРАЛЛЕЛЬНА экрану (как в MoveTool).
 		# Если взять плоскость, перпендикулярную оси, то delta по этой оси
@@ -423,11 +589,16 @@ func _process(delta):
 			return
 		drag_armed = false
 		is_dragging = true
+		# ДИАГНОСТИКА КЛИНА: помогает отличить «ресайз не начался» от
+		# «ресайз идёт, но визуально похож на перемещение».
+		if drag_block != null and str(drag_block.get_meta("type", "")) == "Wedge":
+			print("📐 Wedge resize start: axis=", drag_axis,
+					" scale=", drag_block.scale, " pos=", drag_block.position)
 		# ТОЧКА ОТМЕНЫ: состояние мира ДО ресайза. Записываем при реальном
 		# старте движения (порог пройден), чтобы клик по ручке без drag не
 		# создавал лишний шаг истории.
 		if parent != null and parent.has_method("_push_undo"):
-			parent._push_undo("resize")
+			_undo_step_open = bool(parent._push_undo("resize"))
 
 	if is_dragging and dragging_handle != null and drag_block != null:
 		var mouse_pos = viewport.get_mouse_position()
@@ -441,9 +612,17 @@ func _process(delta):
 			# Переводим движение в ЛОКАЛЬНУЮ систему блока - так ресайз
 			# корректно работает и для повёрнутых блоков.
 			var basis = drag_block.global_transform.basis.orthonormalized()
+			# Ось ручки задана в МИРОВЫХ координатах, а scale — локальный.
+			# У повёрнутого блока (например, клин с RotY=90°) мировая +X
+			# соответствует локальной -Z. Раньше дельта проецировалась на
+			# МИРОВУЮ ось, а масштаб менялся по ЛОКАЛЬНОЙ с тем же именем —
+			# из-за этого клин ресайзился не в ту сторону и «не подгонялся».
+			var local_delta: Vector3 = basis.inverse() * world_delta
+			var local_axis: Vector3 = _principal_axis(basis.inverse() * drag_axis)
+			drag_local_axis = local_axis
 			# signed_delta со знаком: правая ручка (+) движение вправо -
 			# увеличение, левая (-) - уменьшение.
-			var signed_delta = (basis.inverse() * world_delta).dot(drag_axis)
+			var signed_delta = local_delta.dot(local_axis)
 
 			# ПЕРЕСЧЁТ МЕТРОВ В МАСШТАБ.
 			#
@@ -461,11 +640,11 @@ func _process(delta):
 			# совпадает с движением мыши при любой толщине меша.
 			var mesh_size := _mesh_size(drag_block)
 			var axis_size := 1.0
-			if drag_axis.x != 0:
+			if local_axis.x != 0:
 				axis_size = mesh_size.x
-			elif drag_axis.y != 0:
+			elif local_axis.y != 0:
 				axis_size = mesh_size.y
-			elif drag_axis.z != 0:
+			elif local_axis.z != 0:
 				axis_size = mesh_size.z
 			# Защита от нуля/мусора
 			if not is_finite(axis_size) or axis_size <= 0.0001:
@@ -493,11 +672,11 @@ func _process(delta):
 			# места в файле: и до снапа, и после него.
 			var min_scale := MIN_SIZE_METERS / axis_size
 			
-			if drag_axis.x != 0:
+			if local_axis.x != 0:
 				new_scale.x = max(drag_block_initial_scale.x + scale_delta, min_scale)
-			if drag_axis.y != 0:
+			if local_axis.y != 0:
 				new_scale.y = max(drag_block_initial_scale.y + scale_delta, min_scale)
-			if drag_axis.z != 0:
+			if local_axis.z != 0:
 				new_scale.z = max(drag_block_initial_scale.z + scale_delta, min_scale)
 			
 			if grid_snap_enabled:
@@ -574,15 +753,15 @@ func _process(delta):
 				var ns_mx: float = ns_x * msz.x
 				var ns_my: float = ns_y * msz.y
 				var ns_mz: float = ns_z * msz.z
-				if drag_axis.x != 0:
-					var fixed_x = local_center.x - drag_axis.x * (is_x * 0.5)
-					local_center.x = fixed_x + drag_axis.x * (ns_mx * 0.5)
-				if drag_axis.y != 0:
-					var fixed_y = local_center.y - drag_axis.y * (is_y * 0.5)
-					local_center.y = fixed_y + drag_axis.y * (ns_my * 0.5)
-				if drag_axis.z != 0:
-					var fixed_z = local_center.z - drag_axis.z * (is_z * 0.5)
-					local_center.z = fixed_z + drag_axis.z * (ns_mz * 0.5)
+				if local_axis.x != 0:
+					var fixed_x = local_center.x - local_axis.x * (is_x * 0.5)
+					local_center.x = fixed_x + local_axis.x * (ns_mx * 0.5)
+				if local_axis.y != 0:
+					var fixed_y = local_center.y - local_axis.y * (is_y * 0.5)
+					local_center.y = fixed_y + local_axis.y * (ns_my * 0.5)
+				if local_axis.z != 0:
+					var fixed_z = local_center.z - local_axis.z * (is_z * 0.5)
+					local_center.z = fixed_z + local_axis.z * (ns_mz * 0.5)
 				new_pos = basis * local_center
 			
 			# --- РЕСАЙЗ ВСЕЙ МОДЕЛИ ---
@@ -591,48 +770,106 @@ func _process(delta):
 			#   * позиции пересчитываются относительно центра, поэтому
 			#     модель растёт «от центра», а не разъезжается.
 			if entity_id != "" and not entity_members.is_empty():
-				var factor: float = 1.0
-				if drag_axis.x != 0:
-					factor = float(new_scale.x) / maxf(float(drag_block_initial_scale.x), 0.001)
-				elif drag_axis.y != 0:
-					factor = float(new_scale.y) / maxf(float(drag_block_initial_scale.y), 0.001)
-				else:
-					factor = float(new_scale.z) / maxf(float(drag_block_initial_scale.z), 0.001)
-				factor = maxf(factor, 0.05)
-				var pivot: Vector3 = anchored_center
+				# МАСШТАБ МОДЕЛИ: Ctrl = растянуть одну ось, без Ctrl = равномерно.
+				#
+				# Без Ctrl модель масштабируется ПРОПОРЦИОНАЛЬНО по всем
+				# осям (габарит растёт целиком). С Ctrl растягивается только
+				# та ось, за ручку которой взялись. В обоих случаях
+				# противоположная грань модели остаётся на месте — модель
+				# растёт «от неё», как обычный блок.
+				#
+				# Фактор считаем от реального полуразмера модели, поэтому
+				# 1 метр движения мыши = 1 метр роста габарита (с учётом снапа).
+				var drag_basis: Basis = drag_block.global_transform.basis.orthonormalized()
+				# drag_axis уже МИРОВОЙ (так его задаёт ручка). Раньше его
+				# ещё раз поворачивали базисом якоря — у повёрнутой модели
+				# ось ресайза уезжала.
+				var world_axis: Vector3 = drag_axis.normalized()
+				var ref_half: float = absf(world_axis.x) * entity_initial_half.x \
+						+ absf(world_axis.y) * entity_initial_half.y \
+						+ absf(world_axis.z) * entity_initial_half.z
+				if not is_finite(ref_half) or ref_half <= 0.001:
+					ref_half = 0.5
+
+				# СНАП ГАБАРИТА МОДЕЛИ.
+				# Снапим движение мыши в МЕТРАХ (а не коэффициент), тогда
+				# грани модели встают на те же позиции, что и при
+				# перемещении/ресайзе одиночного блока.
+				# Shift — мелкий шаг для точной подгонки.
+				var snap_delta_m: float = float(signed_delta)
+				if grid_snap_enabled:
+					var snap_step: float = grid_snap
+					if Input.is_key_pressed(KEY_SHIFT):
+						snap_step = maxf(grid_snap * 0.1, 0.01)
+					snap_delta_m = snappedf(snap_delta_m, snap_step)
+				var axis_factor: float = (ref_half + snap_delta_m) / ref_half
+				axis_factor = clampf(axis_factor, 0.02, 1000.0)
+
+				# Ctrl — растянуть ТОЛЬКО ось ручки, иначе равномерный масштаб.
+				var stretch_axis := Input.is_key_pressed(KEY_CTRL)
+				var factor_vec := Vector3.ONE * axis_factor
+				if stretch_axis:
+					factor_vec = Vector3.ONE
+					if drag_axis.x != 0:
+						factor_vec.x = axis_factor
+					elif drag_axis.y != 0:
+						factor_vec.y = axis_factor
+					else:
+						factor_vec.z = axis_factor
+
+				# Противоположная грань модели — неподвижная точка.
+				var pivot: Vector3 = entity_initial_center - world_axis * ref_half
+
 				for bid in entity_from_scale.keys():
 					var b = _find_block(str(bid))
 					if b == null or not is_instance_valid(b):
 						continue
 					var s0: Vector3 = entity_from_scale[bid]
 					var p0: Vector3 = entity_from_pos[bid]
-					# Масштаб по растягиваемой оси, остальные — как были.
 					# Нижний предел — MIN_SIZE_METERS (1 мм), а не 0.1 (10 см):
 					# иначе всю модель нельзя было сжать мельче 10 см.
-					var ns := s0
-					if drag_axis.x != 0:
-						ns.x = maxf(s0.x * factor, MIN_SIZE_METERS)
-					elif drag_axis.y != 0:
-						ns.y = maxf(s0.y * factor, MIN_SIZE_METERS)
-					else:
-						ns.z = maxf(s0.z * factor, MIN_SIZE_METERS)
+					var ns := Vector3(
+						maxf(s0.x * factor_vec.x, MIN_SIZE_METERS),
+						maxf(s0.y * factor_vec.y, MIN_SIZE_METERS),
+						maxf(s0.z * factor_vec.z, MIN_SIZE_METERS))
 					b.scale = ns
 					# Текстура масштабируется вместе с блоком: uv1_scale
 					# задан при создании материала и сам по себе не меняется.
 					_refresh_block_uv(b, ns)
-					# Позиция вокруг центра — в МИРОВЫХ координатах, как и
-					# сам pivot. Локальные position дали бы сдвиг модели.
-					var np: Vector3 = pivot + (p0 - pivot) * factor
+					# AutoScale/Stretch подписей и декалей пересчитываем
+					# сразу: иначе они остаются размера до ресайза.
+					_refresh_block_components(b)
+					# Равномерный масштаб — вокруг неподвижной точки по всем
+					# осям. Растяжение оси — двигаем только проекцию на ось.
+					var np: Vector3
+					if stretch_axis:
+						var off := p0 - pivot
+						var along := off.dot(world_axis)
+						np = pivot + off + world_axis * (along * (axis_factor - 1.0))
+					else:
+						np = pivot + (p0 - pivot) * axis_factor
 					# Не пишем неконечные координаты: иначе один «плохой»
 					# блок заражает модель и утаскивает её в NaN.
 					if not (is_finite(np.x) and is_finite(np.y) and is_finite(np.z)):
 						continue
 					b.global_position = np
-				# Показываем габарит модели по растягиваемой оси
+				# Новый фактический габарит модели и живые ручки на нём.
+				var bnd := _entity_bounds()
+				if not bnd.is_empty():
+					anchored_center = bnd["center"]
+					anchored_half = bnd["half"]
 				_ensure_size_label()
-				var shown := anchored_half * 2.0 * factor
-				_update_size_label(shown)
-				_recenter_handles_for_entity()
+				_update_size_label(anchored_half * 2.0)
+				# ВАЖНО: не _recenter_handles_for_entity() — она пересоздаёт
+				# ручки и сбрасывает is_dragging, из-за чего драг обрывался
+				# после первого же кадра («увеличивается только на метр»).
+				_update_handles_at_center(anchored_center, anchored_half)
+				# НЕ return из _process: ниже стоит общая обработка отпускания
+				# кнопки мыши. Раньше здесь был `return`, и при ресайзе модели
+				# отпускание ЛКМ не обрабатывалось вообще — ручка «залипала» и
+				# продолжала тянуться после того, как кнопку отпустили.
+				if not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+					_end_drag()
 				return
 			
 			# ПРИВЯЗКА ПО ДЛИНЕ (Snap Settings → Same Length).
@@ -641,11 +878,11 @@ func _process(delta):
 			# оси — фиксируем РОВНО его размер. Потянешь дальше, размер
 			# выйдет из допуска и привязка отпустит: ресайз продолжается
 			# свободно, без ощущения «залипания».
-			if SnapModes.length_enabled and drag_axis.length() > 0.01:
+			if SnapModes.length_enabled and local_axis.length() > 0.01:
 				var axis_idx: int = 0
-				if drag_axis.y != 0.0:
+				if local_axis.y != 0.0:
 					axis_idx = 1
-				elif drag_axis.z != 0.0:
+				elif local_axis.z != 0.0:
 					axis_idx = 2
 				var others: Array = _snap_neighbors(drag_block)
 				var snapped_new: float = SnapModes.snap_length(
@@ -662,13 +899,15 @@ func _process(delta):
 						new_scale.y = snapped_new
 					else:
 						new_scale.z = snapped_new
-					var shift: Vector3 = drag_axis.normalized() * (delta_size * 0.5)
+					var shift: Vector3 = local_axis.normalized() * (delta_size * 0.5)
 					new_pos += shift
 
 			drag_block.scale = new_scale
 			drag_block.position = new_pos
 			# Текстура следует за новым размером (см. _refresh_block_uv)
 			_refresh_block_uv(drag_block, new_scale)
+			# Подписи/декали: пересчёт AutoScale/Stretch под новый размер.
+			_refresh_block_components(drag_block)
 			
 			# Показываем текущий габарит по растягиваемой оси
 			_ensure_size_label()
@@ -677,28 +916,7 @@ func _process(delta):
 			_update_all_handles_position(drag_block)
 	
 	if not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) and is_dragging:
-		_save_block_scale()
-		is_dragging = false
-		dragging_handle = null
-		drag_block = null
-		_hide_size_label()
-		# КОНЕЦ ШАГА ИСТОРИИ: фиксируем состояние «после».
-		#
-		# _push_undo("resize") снял «до» при старте драга. Без этого
-		# вызова шаг НИКОГДА не закрывался: «после» не записывалось, и
-		# Ctrl+Z после ресайза возвращал состояние ещё до него — блок
-		# «возвращался» к размеру, который был до последнего ресайза.
-		if parent != null and parent.has_method("_commit_undo"):
-			parent._commit_undo()
-		# РУЧКИ — НА НОВЫЙ ГАБАРИТ БЛОКА.
-		#
-		# Без пересоздания ручки оставались по ПРЕЖНЕМУ размеру: блок уже
-		# растянут, а сферы висят там, где были — «инструмент не вернулся».
-		if parent != null and parent.has_method("_refresh_tool_handles"):
-			var sel := ""
-			if parent.has_method("get_selected_id"):
-				sel = str(parent.get_selected_id())
-			parent._refresh_tool_handles(sel)
+		_end_drag()
 		return
 	
 	_update_handles_scale()
@@ -706,6 +924,38 @@ func _process(delta):
 	
 	if resize_active and not is_dragging and not resize_handles.is_empty():
 		_check_handle_hover()
+
+# Завершение драга ресайза: отпускание ЛКМ.
+#
+# Вынесено в отдельную функцию, потому что ресайз МОДЕЛИ выходит из _process
+# своим `return` (см. ветку entity_id выше). Раньше там стоял обычный return,
+# и общий код отпускания внизу не выполнялся: is_dragging оставался true,
+# ручка продолжала тянуться без нажатой кнопки.
+func _end_drag() -> void:
+	_save_block_scale()
+	is_dragging = false
+	dragging_handle = null
+	drag_block = null
+	drag_local_axis = Vector3.ZERO
+	_hide_size_label()
+	# КОНЕЦ ШАГА ИСТОРИИ: фиксируем состояние «после».
+	#
+	# _push_undo("resize") снял «до» при старте драга. Без этого
+	# вызова шаг НИКОГДА не закрывался: «после» не записывалось, и
+	# Ctrl+Z после ресайза возвращал состояние ещё до него — блок
+	# «возвращался» к размеру, который был до последнего ресайза.
+	if _undo_step_open and parent != null and parent.has_method("_commit_undo"):
+		_undo_step_open = false
+		parent._commit_undo()
+	# РУЧКИ — НА НОВЫЙ ГАБАРИТ БЛОКА.
+	#
+	# Без пересоздания ручки оставались по ПРЕЖНЕМУ размеру: блок уже
+	# растянут, а сферы висят там, где были — «инструмент не вернулся».
+	if parent != null and parent.has_method("_refresh_tool_handles"):
+		var sel := ""
+		if parent.has_method("get_selected_id"):
+			sel = str(parent.get_selected_id())
+		parent._refresh_tool_handles(sel)
 
 # Соседи для привязки по длине: все блоки мира, кроме растягиваемого.
 #
@@ -727,8 +977,9 @@ func _snap_neighbors(block) -> Array:
 		out.append({
 			"block": b,
 			"position": b.position,
-			"half": b.scale * 0.5,
+			"half": SnapModes.world_half(b),
 			"rotation": b.rotation,
+			"shape": str(b.get_meta("type", "Cube")),
 		})
 	return out
 
@@ -752,7 +1003,10 @@ func _update_all_handles_position(block):
 	if resize_handles.is_empty() or not is_instance_valid(block):
 		return
 	
-	var half = block.scale / 2.0
+	# ФАКТИЧЕСКИЙ ГАБАРИТ, а не block.scale / 2.0: у форм с неединичным мешем
+	# (и у клина) это разные вещи. И тот же отступ, что при создании ручек,
+	# иначе ручки «прыгают» в первый кадр драга.
+	var half = _mesh_size(block) * block.scale / 2.0
 	var directions = [
 		Vector3.RIGHT, Vector3.LEFT,
 		Vector3.UP, Vector3.DOWN,
@@ -762,37 +1016,54 @@ func _update_all_handles_position(block):
 	
 	for i in range(6):
 		if i < resize_handles.size() and is_instance_valid(resize_handles[i]):
-			var axis = directions[i]
-			var offset = (half + Vector3(0.25, 0.25, 0.25)) * axis
+			var offset = _handle_offset(directions[i], half, basis, block)
 			resize_handles[i].position = block.position + basis * offset
 
 func _update_handles_scale():
 	if resize_handles.is_empty() or camera == null:
 		return
-	var center = Vector3.ZERO
-	var count = 0
-	for handle in resize_handles:
-		if is_instance_valid(handle):
-			center += handle.position
-			count += 1
-	if count == 0:
+	# ВО ВРЕМЯ ДРАГА РАЗМЕР РУЧЕК ЗАМОРОЖЕН.
+	#
+	# Иначе при растягивании блока ручки уезжают от камеры, и их размер
+	# пересчитывался каждый кадр — они «пульсировали» прямо под курсором.
+	# Фиксируем экранный размер на момент захвата.
+	if is_dragging or drag_armed:
 		return
-	center /= count
-	
-	var distance = camera.global_position.distance_to(center)
-	# Мягкий авторазмер по дистанции, как у колец Rotate: вблизи ручки не
-	# занимают весь экран, вдали не превращаются в точки.
-	var scale_factor = clampf(distance / handle_scale_distance, 0.8, 1.6)
-	
-	# Масштабируем ТОЛЬКО меш, не саму ноду: нода несёт CollisionShape3D, и
-	# её масштаб раздувал бы хитбокс вместе с ручкой — попадать приходилось
-	# бы мимо видимой сферы.
 	for handle in resize_handles:
 		if not is_instance_valid(handle):
 			continue
-		for child in handle.get_children():
-			if child is MeshInstance3D:
-				child.scale = Vector3.ONE * scale_factor
+		_apply_handle_radius(handle,
+				_screen_handle_radius(handle.global_position))
+
+# Радиус ручки в МИРОВЫХ метрах, дающий постоянные HANDLE_PIXELS на экране.
+func _screen_handle_radius(world_pos: Vector3) -> float:
+	if camera == null:
+		return HANDLE_BASE_RADIUS
+	var vp_h: float = 900.0
+	if viewport != null and viewport.has_method("get_visible_rect"):
+		vp_h = maxf(viewport.get_visible_rect().size.y, 1.0)
+	var tan_half: float = tan(deg_to_rad(camera.fov) * 0.5)
+	# Метров на пиксель на расстоянии 1 м.
+	var per_px_at_unit: float = 2.0 * tan_half / vp_h
+	var d: float = camera.global_position.distance_to(world_pos)
+	return clampf(d * per_px_at_unit * HANDLE_PIXELS, 0.008, 25.0)
+
+# Ставит видимую сферу и хитбокс ручки на нужный мировой радиус.
+func _apply_handle_radius(handle, target_r: float) -> void:
+	if not is_instance_valid(handle):
+		return
+	var f: float = target_r / HANDLE_BASE_RADIUS
+	for child in handle.get_children():
+		if child is MeshInstance3D:
+			if child.has_meta("is_xray"):
+				child.scale = Vector3.ONE * f * 1.02
+			else:
+				child.scale = Vector3.ONE * f
+		elif child is CollisionShape3D:
+			# ХИТБОКС = ВИДИМАЯ СФЕРА, поэтому тоже обновляем.
+			var sh = child.shape
+			if sh is SphereShape3D:
+				sh.radius = target_r
 
 # Анимация размера при наведении УБРАНА: ручки не «раздуваются» под
 # курсором. Функция оставлена пустой — её вызывает _process.
@@ -879,9 +1150,10 @@ func _update_size_label(size: Vector3) -> void:
 	size_label.visible = true
 	# Показываем габарит по той оси, которую тянем
 	var v := 1.0
-	if drag_axis.x != 0:
+	var axis: Vector3 = drag_local_axis if drag_local_axis != Vector3.ZERO else drag_axis
+	if axis.x != 0:
 		v = size.x
-	elif drag_axis.y != 0:
+	elif axis.y != 0:
 		v = size.y
 	else:
 		v = size.z
@@ -893,9 +1165,9 @@ func _update_size_label(size: Vector3) -> void:
 	var real := v
 	if is_instance_valid(drag_block):
 		var ms := _mesh_size(drag_block)
-		if drag_axis.x != 0:
+		if axis.x != 0:
 			real = v * ms.x
-		elif drag_axis.y != 0:
+		elif axis.y != 0:
 			real = v * ms.y
 		else:
 			real = v * ms.z
@@ -917,6 +1189,19 @@ func _hide_size_label() -> void:
 # у куба меш 1x1x1 (1.0 масштаба = 1 метр), у SpawnBlock толщина 0.1
 # (1.0 масштаба = 0.1 метра). Без этого пересчёта тонкие формы
 # ресайзились в 10 раз медленнее куба.
+func _principal_axis(v: Vector3) -> Vector3:
+	# Ближайшая главная ось: у повёрнутого на 90° блока локальная ось
+	# почти точно совпадает с одной из X/Y/Z, но из-за float-погрешности
+	# компоненты не равны нулю. Округляем до чистого направления.
+	var ax := absf(v.x)
+	var ay := absf(v.y)
+	var az := absf(v.z)
+	if ax >= ay and ax >= az:
+		return Vector3(signf(v.x) if ax > 0.0001 else 1.0, 0.0, 0.0)
+	if ay >= az:
+		return Vector3(0.0, signf(v.y) if ay > 0.0001 else 1.0, 0.0)
+	return Vector3(0.0, 0.0, signf(v.z) if az > 0.0001 else 1.0)
+
 func _mesh_size(block) -> Vector3:
 	if block == null or not is_instance_valid(block):
 		return Vector3.ONE
@@ -934,7 +1219,26 @@ func _mesh_size(block) -> Vector3:
 	return s
 
 
+# Пересчитать привязанные к блоку компоненты (TextLabel/Decal) после
+# изменения масштаба. Connector знает про GameMain, поэтому основная
+# логика там, а здесь — безопасный вызов.
+func _refresh_block_components(block) -> void:
+	if block == null or not is_instance_valid(block):
+		return
+	if parent != null and parent.has_method("refresh_components_for_block"):
+		parent.refresh_components_for_block(block)
+
 func _save_block_scale():
+	# Для модели сохраняем ВСЕ её блоки: масштаб и позиции меняются у всех,
+	# а не только у блока-якоря. Раньше в metadata попадал один блок, и
+	# после перезагрузки проекта модель возвращалась нерастянутой.
+	if entity_id != "" and not entity_members.is_empty():
+		for bid in entity_members:
+			var b = _find_block(str(bid))
+			if b != null and is_instance_valid(b):
+				if parent and parent.has_method("save_block_to_json"):
+					parent.save_block_to_json(b)
+		return
 	if drag_block != null and is_instance_valid(drag_block):
 		print("📏 ResizeTool save: scale=", drag_block.scale, " pos=", drag_block.position)
 		if parent and parent.has_method("save_block_to_json"):
@@ -948,10 +1252,8 @@ func _input(event):
 		if event.pressed:
 			try_grab_handle()
 		else:
-			if is_dragging:
-				_save_block_scale()
-				is_dragging = false
-				dragging_handle = null
-				drag_block = null
-			# Снимаем «взведённый» захват: клик без движения — не ресайз
+			# Завершение настоящего драга делает _process: там же сохранение
+			# масштаба и пересоздание ручек по НОВОМУ габариту. Если гасить
+			# is_dragging здесь, _process уже не увидит отпускание и ручки
+			# останутся на старом месте.
 			drag_armed = false

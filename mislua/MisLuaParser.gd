@@ -2,8 +2,8 @@
 class_name MisLuaParser
 
 # ==================== MisLuaParser.gd ====================
-# Рекурсивный спуск: токены -> AST (Dictionary-узлы).
-# См. грамматику в plans/mislua_plan.md.
+# Recursive descent: tokens -> AST (Dictionary nodes).
+# Language reference: docs/en/mislua.md.
 
 var _tokens: Array = []
 var _pos := 0
@@ -63,6 +63,33 @@ func _expect(type: int, what: String) -> Dictionary:
 
 func _err(msg: String) -> Dictionary:
 	return {"error": msg, "line": _cur()["line"]}
+
+# Имена свойств и методов после '.' / ':' могут совпадать с ключевыми
+# словами: players.local, obj.end, obj.for и т.п. Лексер отдаёт их не как
+# TK_NAME, а отдельными типами, из-за чего _expect(TK_NAME) падал с
+# «expected field name but found 'local'». Здесь принимаем оба варианта.
+const PROPERTY_KEYWORDS := [
+	MisLuaLexer.TK_LOCAL, MisLuaLexer.TK_FUNCTION, MisLuaLexer.TK_END,
+	MisLuaLexer.TK_IF, MisLuaLexer.TK_THEN, MisLuaLexer.TK_ELSEIF,
+	MisLuaLexer.TK_ELSE, MisLuaLexer.TK_WHILE, MisLuaLexer.TK_DO,
+	MisLuaLexer.TK_FOR, MisLuaLexer.TK_IN, MisLuaLexer.TK_RETURN,
+	MisLuaLexer.TK_BREAK, MisLuaLexer.TK_NIL, MisLuaLexer.TK_TRUE,
+	MisLuaLexer.TK_FALSE, MisLuaLexer.TK_AND, MisLuaLexer.TK_OR,
+	MisLuaLexer.TK_NOT
+]
+
+func _expect_property(what: String) -> Dictionary:
+	var t := _cur()
+	if int(t.get("type", -1)) == MisLuaLexer.TK_NAME \
+			or PROPERTY_KEYWORDS.has(int(t.get("type", -1))):
+		_pos += 1
+		return t
+	if _fatal.is_empty():
+		_fatal = {
+			"error": "expected " + what + " but found '" + str(t.get("value", "?")) + "'",
+			"line": int(t.get("line", 0))
+		}
+	return _fatal
 
 func _semicolon():
 	_match(MisLuaLexer.TK_SEMI)
@@ -390,7 +417,7 @@ func _postfix() -> Dictionary:
 		return base
 	while true:
 		if _match(MisLuaLexer.TK_DOT):
-			var name_tok := _expect(MisLuaLexer.TK_NAME, "field name")
+			var name_tok := _expect_property("field name")
 			if name_tok.has("error"):
 				return name_tok
 			base = {"k": "get", "obj": base, "key": name_tok["value"], "line": name_tok["line"]}
@@ -401,7 +428,7 @@ func _postfix() -> Dictionary:
 			_expect(MisLuaLexer.TK_RBRACKET, "']'")
 			base = {"k": "get", "obj": base, "key": idx, "line": base.get("line", 0)}
 		elif _match(MisLuaLexer.TK_COLON):
-			var name_tok2 := _expect(MisLuaLexer.TK_NAME, "method name")
+			var name_tok2 := _expect_property("method name")
 			if name_tok2.has("error"):
 				return name_tok2
 			var args: Array = _args()

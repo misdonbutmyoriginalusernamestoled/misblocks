@@ -1,6 +1,8 @@
 extends Object
 class_name Atmosphere
 
+const Settings = preload("res://Settings.gd")
+
 # ==================== Atmosphere.gd ====================
 # Единый источник настроек ОКРУЖЕНИЯ в духе Roblox ~2018.
 #
@@ -69,7 +71,9 @@ const HAZE_HEIGHT := 9.0
 # Энергия солнца. Яркость подобрана так, чтобы солнце ЗАМЕТНО превосходило
 # ambient: иначе свет просто не читается и кажется, что его нет.
 const SUN_COLOR := Color(1.0, 0.96, 0.88)
-const SUN_ENERGY_DAY := 2.0
+# Яркость снижена: 1.75 + ambient 0.72 заливали сцену светом, и белые
+# поверхности уходили в пересвет. 1.45 сохраняет читаемое солнце.
+const SUN_ENERGY_DAY := 1.45
 const SUN_ENERGY_NIGHT := 0.05
 # Ambient ОТ НЕБА: голубоватый, чтобы тени не были чёрными.
 #
@@ -79,9 +83,13 @@ const SUN_ENERGY_NIGHT := 0.05
 #           ~1.4x, и directional-свет визуально не читается (казалось, что
 #           солнца нет вообще);
 #   0.50 -> контраст ~3:1: тени видны, при этом темнота не давит.
-const AMBIENT_COLOR := Color(0.42, 0.52, 0.70)
-const AMBIENT_ENERGY := 0.5
-const SHADOW_OPACITY := 0.85
+# Ровный свет как в классическом Roblox: небо и потолок не должны
+# проваливаться в тень, а блики от ламп — пересвечивать стены.
+const AMBIENT_COLOR := Color(0.66, 0.72, 0.84)
+# 0.50 — задокументированный баланс ~3:1 с солнцем. Прежние 0.72
+# заливали сцену ровным светом и делали её «пересвеченной».
+const AMBIENT_ENERGY := 0.50
+const SHADOW_OPACITY := 0.55
 
 # ------------------------------------------------------------------ ТУМАН
 # ОТКЛЮЧЁН ПОЛНОСТЬЮ. Был слишком плотный и давал «коробку» вокруг сцены.
@@ -135,24 +143,15 @@ static func build_environment(night: bool = false) -> Environment:
 # t: 0 = день, 1 = ночь. Промежуточные значения дают закат/рассвет —
 # без резкого скачка, который получался при булевом переключении.
 static func build_environment_blend(t: float) -> Environment:
-	var k := clampf(t, 0.0, 1.0)
 	var env := Environment.new()
 	env.background_mode = Environment.BG_SKY
-
-	env.sky = build_sky_blend(k)
-
-	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = AMBIENT_COLOR.lerp(Color(0.22, 0.28, 0.42), k)
-	env.ambient_light_energy = lerpf(AMBIENT_ENERGY, 0.18, k)
-
+	env.sky = build_sky_blend(t)
 	env.fog_enabled = not DEBUG_DISABLE_FOG
 	# FOG_MODE_EXPONENTIAL вместо DEPTH: у DEPTH есть ЖЁСТКАЯ граница на
 	# fog_depth_end, за которой туман обрывается — вместе с ней появлялась
 	# видимая «коробка» вокруг сцены. Экспоненциальный туман затухает
 	# плавно и границы не имеет.
 	env.fog_mode = Environment.FOG_MODE_EXPONENTIAL
-	env.fog_light_color = FOG_COLOR.lerp(Color(0.16, 0.20, 0.34), k)
-	env.fog_density = FOG_DENSITY * 1.4
 	# Оставлены для совместимости: в экспоненциальном режиме не используются
 	env.fog_depth_begin = FOG_BEGIN
 	env.fog_depth_end = FOG_END
@@ -165,12 +164,48 @@ static func build_environment_blend(t: float) -> Environment:
 	# При 0 туман работает только по геометрии, небо — целиком на шейдере.
 	env.fog_sky_affect = 0.0
 
-	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	# ACES вместо LINEAR: линейный тонмаппинг обрезал яркость в чистый белый,
+	# из-за чего вокруг ламп на потолке появлялись резкие белые круги.
+	# ACES мягко сжимает яркие участки — свет ложится плавным пятном,
+	# как в Roblox.
+	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.tonemap_exposure = TONEMAP_EXPOSURE
 	env.tonemap_white = TONEMAP_WHITE
 	env.glow_enabled = GLOW_ENABLED
 
+	apply_environment_blend(env, t)
 	return env
+
+
+# Обновляет УЖЕ СОЗДАННОЕ окружение под новое время суток.
+#
+# Зачем: цикл дня раньше каждые 50 мс вызывал build_environment_blend().
+# Тот создавал новые Environment, Sky, Shader и ShaderMaterial — то есть
+# заново компилировал шейдер неба по 20 раз в секунду. В экспортированной
+# сборке это давало постоянные подвисания. Здесь меняются только параметры
+# готовых ресурсов, без создания объектов и без перекомпиляции шейдера.
+static func apply_environment_blend(env: Environment, t: float) -> void:
+	if env == null:
+		return
+	var k := clampf(t, 0.0, 1.0)
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = AMBIENT_COLOR.lerp(Color(0.22, 0.28, 0.42), k)
+	env.ambient_light_energy = lerpf(AMBIENT_ENERGY, 0.18, k)
+	env.fog_light_color = FOG_COLOR.lerp(Color(0.16, 0.20, 0.34), k)
+	env.fog_density = FOG_DENSITY * 1.4
+	apply_sky_blend(env.sky, k)
+
+
+# Обновляет материал существующего неба (без пересоздания Sky).
+static func apply_sky_blend(sky: Sky, t: float) -> void:
+	if sky == null:
+		return
+	var k := clampf(t, 0.0, 1.0)
+	var mat := sky.sky_material
+	if mat is ShaderMaterial:
+		_apply_sky_shader_blend(mat as ShaderMaterial, k)
+	elif mat is ProceduralSkyMaterial:
+		_apply_procedural_blend(mat as ProceduralSkyMaterial, k)
 
 
 # Небо с плавным переходом: k = 0 день, k = 1 ночь.
@@ -181,6 +216,15 @@ static func build_sky(night: bool) -> Sky:
 static func build_sky_blend(k: float) -> Sky:
 	var sky := Sky.new()
 	sky.set_material(_build_sky_material_blend(clampf(k, 0.0, 1.0)))
+	# ВАЖНО ПРО ПРОИЗВОДИТЕЛЬНОСТЬ. Небо — это ShaderMaterial, и при
+	# PROCESS_MODE_AUTOMATIC движок выбирает для него REALTIME: каждый кадр
+	# шейдер неба рисуется ещё и в кубическую карту освещения (6 граней).
+	# На 4K это заметная часть кадра, хотя небо меняется только 20 раз в
+	# секунду и в отражениях не используется (ambient берётся из цвета).
+	# QUALITY считает карту один раз при старте; видимый фон всё равно
+	# рисуется живым материалом и обновляется через apply_sky_blend().
+	sky.process_mode = Sky.PROCESS_MODE_QUALITY
+	sky.radiance_size = Sky.RADIANCE_SIZE_128
 	return sky
 
 
@@ -202,7 +246,13 @@ static func _build_sky_material_blend(k: float) -> Material:
 	sh.code = SKY_SHADER
 	var mat := ShaderMaterial.new()
 	mat.shader = sh
+	_apply_sky_shader_blend(mat, k)
+	return mat
 
+
+# Параметры шейдера неба под долю ночи k. Вынесено отдельно: тот же код
+# обновляет уже существующий материал, не создавая Shader заново.
+static func _apply_sky_shader_blend(mat: ShaderMaterial, k: float) -> void:
 	var top := SKY_TOP.lerp(Color(0.05, 0.07, 0.16), k)
 	var horizon := SKY_HORIZON.lerp(Color(0.16, 0.20, 0.34), k)
 	var g_horizon := GROUND_HORIZON.lerp(Color(0.12, 0.15, 0.26), k)
@@ -231,27 +281,24 @@ static func _build_sky_material_blend(k: float) -> Material:
 	# Звёзды проявляются постепенно: на закате их ещё нет
 	mat.set_shader_parameter("stars_on", STARS_ENABLED)
 	mat.set_shader_parameter("stars_amount", smoothstep(0.35, 0.85, k))
-	return mat
 
 
 # Процедурное небо без облаков (запасной путь).
 static func _build_procedural(night: bool) -> ProceduralSkyMaterial:
 	var mat := ProceduralSkyMaterial.new()
-	if night:
-		mat.sky_top_color = Color(0.05, 0.07, 0.16)
-		mat.sky_horizon_color = Color(0.16, 0.20, 0.34)
-		mat.ground_horizon_color = Color(0.12, 0.15, 0.26)
-		mat.ground_bottom_color = Color(0.06, 0.08, 0.15)
-	else:
-		mat.sky_top_color = SKY_TOP
-		mat.sky_horizon_color = SKY_HORIZON
-		mat.ground_horizon_color = GROUND_HORIZON
-		mat.ground_bottom_color = GROUND_BOTTOM
+	_apply_procedural_blend(mat, 1.0 if night else 0.0)
+	return mat
+
+
+static func _apply_procedural_blend(mat: ProceduralSkyMaterial, k: float) -> void:
+	mat.sky_top_color = SKY_TOP.lerp(Color(0.05, 0.07, 0.16), k)
+	mat.sky_horizon_color = SKY_HORIZON.lerp(Color(0.16, 0.20, 0.34), k)
+	mat.ground_horizon_color = GROUND_HORIZON.lerp(Color(0.12, 0.15, 0.26), k)
+	mat.ground_bottom_color = GROUND_BOTTOM.lerp(Color(0.06, 0.08, 0.15), k)
 	mat.sky_curve = SKY_CURVE
 	mat.ground_curve = GROUND_CURVE
 	mat.sun_angle_max = 20.0
 	mat.sun_curve = 0.08
-	return mat
 
 
 # Шейдер неба.
@@ -605,12 +652,20 @@ void sky() {
 """
 
 
+# Включены ли тени по настройке игрока.
+static func shadows_on() -> bool:
+	return Settings.get_shadows()
+
+
 # Настраивает directional-свет (солнце).
 static func configure_sun(sun: DirectionalLight3D) -> void:
 	sun.light_color = SUN_COLOR
 	sun.light_energy = SUN_ENERGY_DAY
 	sun.light_indirect_energy = 1.0
-	sun.shadow_enabled = true
+	# Мягкие тени как в классическом Roblox: они дают объём, но не делают
+	# потолок чёрным — ambient остаётся достаточно ярким. Игрок может
+	# выключить их чекбоксом Shadows в Settings.
+	sun.shadow_enabled = Settings.get_shadows()
 	sun.shadow_opacity = SHADOW_OPACITY
 	sun.shadow_bias = 0.1
 	sun.shadow_normal_bias = 0.05

@@ -6,13 +6,16 @@ class_name SceneExplorer
 # по ПКМ (Copy/Paste/Cut/Copy+Paste/Rename/Remove/Copy Parameters).
 # Rename — мини-окно: заголовок, поле и Cancel (F2 или двойной клик).
 
-# Плавное появление попапов (контекстное меню, окно переименования)
-const PopupFade = preload("res://PopupFade.gd")
+# Построчная диагностика дерева — только для отладки. В обычной работе
+# выключена: печать каждого блока при каждой перестройке сильно тормозит.
+const DEBUG_TREE_LOG := false
+const TREE_CHUNK := 40
 
 var blocks = []
 var selected_id = ""
 var hovered_item: TreeItem = null
 var _updating = false
+var _tree_chunking := false
 # Состояние нажатия ЛКМ: клик по элементу, уже входящему в мультивыбор,
 # может быть началом перетаскивания — выбор не сбрасываем до отпускания.
 var _press_item: TreeItem = null
@@ -21,6 +24,7 @@ var _press_was_multi := false
 # НЕ отправляет одиночный выбор: Tree испускает item_selected на каждый
 # select(), и без этого выделение сбрасывалось к одному объекту.
 var _multi_selecting := false
+var _suppress_item_selected_signals := false
 var _context_item_id = ""
 # Скрипты MisLua: массив словарей {Id, Name, ParentId, Source, Enabled}.
 var scripts: Array = []
@@ -31,6 +35,14 @@ var _context_parent_id = ""
 var entities: Array = []
 var selected_entity_id = ""
 var search_query: String = ""
+# Индексы «родитель -> дети», строятся один раз на перестройку дерева.
+# Раньше для каждого блока/сущности заново перебирались ВСЕ блоки, скрипты
+# и сущности — получался O(N²), из-за чего на большом мире добавление и
+# выделение объектов сильно фризили.
+var _by_parent_blocks: Dictionary = {}
+var _by_parent_scripts: Dictionary = {}
+var _by_parent_entities: Dictionary = {}
+var _all_object_ids: Dictionary = {}
 
 signal block_selected(block_id: String)
 signal block_copy_requested(block_id: String)
@@ -39,7 +51,8 @@ signal block_paste_requested()
 signal block_duplicate_requested(block_id: String, at_original: bool)
 signal block_rename_requested(block_id: String)
 signal block_remove_requested(block_id: String)
-signal block_copy_params_requested(block_id: String)
+# Save to JSON: выбранный блок/модель + дочерние объекты.
+signal object_save_json_requested(object_id: String)
 # Новый блок из пункта «Add Element» (parent_id: сущность-родитель или "")
 signal block_add_requested(shape_name: String, parent_id: String)
 signal script_selected(script_id: String)
@@ -47,6 +60,10 @@ signal script_selected(script_id: String)
 signal script_new_requested(parent_block_id: String)
 signal script_rename_requested(script_id: String)
 signal script_delete_requested(script_id: String)
+signal script_copy_requested(script_id: String)
+signal script_paste_requested(parent_id: String)
+signal script_cut_requested(script_id: String)
+signal script_duplicate_requested(script_id: String)
 # Сущности Model/Group
 signal entity_selected(entity_id: String)
 signal entity_rename_requested(entity_id: String)
@@ -56,6 +73,7 @@ signal entity_add_requested(entity_type: String)
 signal lighting_selected()
 # Копирование модели (Copy+Paste из контекстного меню)
 signal entity_duplicate_requested(entity_id: String)
+signal entity_export_requested(entity_id: String)
 # Разгруппировка модели (блоки обратно в мир/родителю, сущность удаляется)
 signal entity_ungroup_requested(entity_id: String)
 # Group: сгруппировать текущее выделение (обрабатывает EditorUIBuilder)
@@ -77,12 +95,16 @@ const CTX_CP = 20
 const CTX_CP_ORIG = 21
 const CTX_UNGROUP = 22
 const CTX_GROUP = 23
+const CTX_DUPLICATE = 24
 const CTX_RENAME = 14
 const CTX_REMOVE = 15
 const CTX_COPY_PARAMS = 16
+const CTX_SELECT_CHILDREN = 17
+const CTX_SELECT_PARENT = 18
 const CTX_SCRIPT_NEW = 30
 const CTX_SCRIPT_RENAME = 31
 const CTX_SCRIPT_DELETE = 32
+const CTX_EXPORT_MODEL = 33
 # Пункт «Add Element»: Script + формы блоков (подменю)
 const CTX_ADD_SCRIPT = 40
 const CTX_ADD_CUBE = 41
@@ -97,9 +119,14 @@ const CTX_ADD_LIGHT = 52
 const CTX_ADD_SOUND = 53
 const CTX_ADD_TEXT = 54
 const CTX_ADD_CLICK = 55
+const CTX_ADD_DECAL = 56
+const CTX_ADD_PHYSICSMOVE = 57
+const CTX_ADD_WELD = 58
+const CTX_ADD_VALUE = 59
+const CTX_ADD_TOUCH = 60
 
 # Формы, доступные в подменю «Add Element» (без Capsule, как в тулбаре)
-const ADD_SHAPES = ["Cube", "Sphere", "Cylinder", "Wedge", "Torus"]
+const ADD_SHAPES = ["Cube", "Sphere", "Cylinder", "Wedge", "Torus", "Sculpture"]
 
 var context_menu: PopupMenu
 
@@ -113,6 +140,11 @@ var _context_item: TreeItem = null
 func _ready():
 	columns = 1
 	column_titles_visible = false
+	# ПОИСК ПО КЛАВИШАМ В ДЕРЕВЕ ОТКЛЮЧЁН.
+	# У Tree есть встроенный allow_search: нажатие буквы перескакивает на
+	# элемент с таким именем. В Explorer это мешало — буквы уходили в дерево
+	# вместо камеры/горячих клавиш, а фильтр уже есть в отдельном поле.
+	allow_search = false
 	item_selected.connect(_on_item_selected)
 	item_activated.connect(_on_item_activated)
 	# SELECT_MULTI нужен для ВИЗУАЛЬНОЙ подсветки нескольких строк и работы
@@ -143,38 +175,52 @@ func _build_tree_theme():
 	flat_style.corner_radius_bottom_right = 0
 	
 	var bg = flat_style.duplicate()
-	bg.bg_color = Color(0.08, 0.08, 0.08)
+	bg.bg_color = Stylesheet.TREE_BG
 	add_theme_stylebox_override("bg", bg)
 	
 	var normal = flat_style.duplicate()
-	normal.bg_color = Color(0.08, 0.08, 0.08)
+	normal.bg_color = Stylesheet.TREE_BG
 	add_theme_stylebox_override("normal", normal)
 	
 	var hover = flat_style.duplicate()
-	hover.bg_color = Color(0.15, 0.15, 0.15)
+	hover.bg_color = Stylesheet.TREE_HOVER
 	add_theme_stylebox_override("hover", hover)
 	
 	var selected = flat_style.duplicate()
-	selected.bg_color = Color(0.2, 0.2, 0.25)
+	selected.bg_color = Stylesheet.TREE_SELECTED
 	add_theme_stylebox_override("selected", selected)
 	
 	var selected_focus = flat_style.duplicate()
-	selected_focus.bg_color = Color(0.2, 0.2, 0.25)
+	selected_focus.bg_color = Stylesheet.TREE_SELECTED
 	add_theme_stylebox_override("selected_focus", selected_focus)
 	
 	var selected_hover = flat_style.duplicate()
-	selected_hover.bg_color = Color(0.2, 0.2, 0.25)
+	selected_hover.bg_color = Stylesheet.TREE_SELECTED
 	add_theme_stylebox_override("selected_hover", selected_hover)
 	
-	add_theme_color_override("font_color", Color(0.85, 0.85, 0.85))
-	add_theme_color_override("font_selected_color", Color(1.0, 1.0, 1.0))
-	add_theme_color_override("font_hover_color", Color(1.0, 1.0, 1.0))
-	# Иконки дерева: текстура 64px (svg/scale=4) — рисуем строго в 16px,
-	# иначе строки Explorer становятся исполинскими.
+	add_theme_color_override("font_color", Stylesheet.TREE_TEXT)
+	add_theme_color_override("font_selected_color", Stylesheet.BUTTON_TEXT_HOVER)
+	add_theme_color_override("font_hover_color", Stylesheet.BUTTON_TEXT_HOVER)
+	
 	add_theme_constant_override("icon_max_width", 16)
 	add_theme_constant_override("icon_max_height", 16)
 
+func refresh_theme() -> void:
+	_build_tree_theme()
+	if context_menu != null:
+		context_menu.add_theme_stylebox_override("panel", Stylesheet.popup_menu_style())
+		context_menu.add_theme_stylebox_override("normal", Stylesheet.popup_item_normal())
+		context_menu.add_theme_stylebox_override("hover", Stylesheet.popup_item_hover())
+		context_menu.add_theme_stylebox_override("pressed", Stylesheet.popup_item_pressed())
+		context_menu.add_theme_stylebox_override("separator", Stylesheet.popup_separator())
+		context_menu.add_theme_color_override("font_color", Stylesheet.POPUP_TEXT_COLOR)
+		context_menu.add_theme_color_override("font_hover_color", Stylesheet.POPUP_TEXT_HOVER)
+	queue_redraw()
+
 func _icon(name: String) -> Texture2D:
+	# У TouchDetector и ClickDetector одна и та же маркерная иконка.
+	if name == "touchdetector":
+		name = "clickdetector"
 	var path = "res://icons/" + name + ".svg"
 	if ResourceLoader.exists(path):
 		return load(path)
@@ -184,7 +230,7 @@ func _icon(name: String) -> Texture2D:
 # Неизвестные/новые формы получают иконку куба как fallback.
 func _icon_for_shape(shape: String) -> Texture2D:
 	var name = shape.to_lower()
-	if not ["cube", "sphere", "cylinder", "wedge", "torus"].has(name):
+	if not ["cube", "sphere", "cylinder", "wedge", "torus", "sculpture", "spawnblock", "seatblock"].has(name):
 		name = "cube"
 	return _icon(name)
 
@@ -222,6 +268,11 @@ func _build_context_menu():
 	add_menu.add_icon_item(_icon("sound"), "Sound", CTX_ADD_SOUND)
 	add_menu.add_icon_item(_icon("textlabel"), "TextLabel", CTX_ADD_TEXT)
 	add_menu.add_icon_item(_icon("clickdetector"), "ClickDetector", CTX_ADD_CLICK)
+	add_menu.add_icon_item(_icon("clickdetector"), "TouchDetector", CTX_ADD_TOUCH)
+	add_menu.add_icon_item(_icon("decal"), "Decal", CTX_ADD_DECAL)
+	add_menu.add_icon_item(_icon("physicsmove"), "PhysicsMove", CTX_ADD_PHYSICSMOVE)
+	add_menu.add_icon_item(_icon("weld"), "Weld", CTX_ADD_WELD)
+	add_menu.add_icon_item(_icon("value"), "Value", CTX_ADD_VALUE)
 	context_menu.add_child(add_menu)
 	context_menu.add_submenu_item("Add Element", "AddElementMenu")
 	context_menu.add_separator()
@@ -229,6 +280,7 @@ func _build_context_menu():
 	context_menu.add_icon_item(_icon("copy"), "Copy", CTX_COPY, KEY_C | KEY_MASK_CTRL)
 	context_menu.add_icon_item(_icon("paste"), "Paste", CTX_PASTE, KEY_V | KEY_MASK_CTRL)
 	context_menu.add_icon_item(_icon("cut"), "Cut", CTX_CUT, KEY_X | KEY_MASK_CTRL)
+	context_menu.add_icon_item(_icon("duplicate"), "Duplicate", CTX_DUPLICATE)
 	
 	var cp_menu = PopupMenu.new()
 	cp_menu.name = "CopyPasteMenu"
@@ -241,12 +293,19 @@ func _build_context_menu():
 	context_menu.add_icon_item(_icon("group"), "Ungroup", CTX_UNGROUP)
 	# Group: сгруппировать блоки/выделение (для блоков, скриптов и корня)
 	context_menu.add_icon_item(_icon("model"), "Group", CTX_GROUP, KEY_G | KEY_MASK_CTRL)
+	context_menu.add_separator()
+	# Выбор детей/родителя прямо из дерева (как в Roblox Studio).
+	context_menu.add_icon_item(_icon("select"), "Select Children", CTX_SELECT_CHILDREN)
+	context_menu.add_icon_item(_icon("select"), "Select Parent", CTX_SELECT_PARENT)
+	context_menu.add_separator()
 	
 	# Rename/Remove универсальны: действуют и на блоки, и на скрипты, и на сущности
 	context_menu.add_icon_item(_icon("edit"), "Rename", CTX_RENAME, KEY_F2)
 	context_menu.add_icon_item(_icon("remove"), "Remove", CTX_REMOVE, KEY_DELETE)
 	context_menu.add_separator()
-	context_menu.add_icon_item(_icon("open"), "Copy Parameters", CTX_COPY_PARAMS)
+	context_menu.add_icon_item(_icon("open"), "Save to JSON", CTX_COPY_PARAMS)
+	# Экспорт готового объекта в формат AssetBox (только для Model/Group).
+	context_menu.add_icon_item(_icon("assetbox"), "Export to .mbmodel", CTX_EXPORT_MODEL)
 	context_menu.add_separator()
 	context_menu.add_icon_item(_icon("add"), "New Script", CTX_SCRIPT_NEW)
 	
@@ -271,6 +330,15 @@ func update_scripts(new_scripts: Array):
 
 func update_entities(new_entities: Array):
 	entities = new_entities
+	_rebuild_tree()
+
+# Пакетное обновление: сущности + скрипты + блоки за ОДНУ перестройку.
+# Раньше три отдельных update_* перестраивали всё дерево три раза подряд —
+# при большом мире добавление объекта заметно подвешивало редактор.
+func update_all(new_entities: Array, new_scripts: Array, new_blocks: Array):
+	entities = new_entities
+	scripts = new_scripts
+	blocks = new_blocks
 	_rebuild_tree()
 
 
@@ -301,26 +369,30 @@ func _find_item_by_id(target_id: String) -> TreeItem:
 
 # Прокручивает к объекту и подсвечивает его.
 #
-# РОДИТЕЛЕЙ НЕ РАСКРЫВАЕМ.
-#
-# Раньше здесь стояло `p.collapsed = false` для всех родителей — и это
-# ломало свёртывание: клик по стрелке тоже даёт item_selected, редактор
-# звал focus_object, и модель тут же разворачивалась обратно. Свернуть
-# дерево было невозможно.
-#
-# Теперь фокус ТОЛЬКО прокручивает и выделяет. Если объект внутри
-# свёрнутой модели — Tree сам покажет его при выделении (scroll_to_item
-# раскрывает ветку по пути), а сама модель остаётся свёрнутой, пока
-# пользователь её не раскроет.
-func focus_object(focus_id: String, need_scroll: bool = true) -> bool:
+# По умолчанию разворачивает родителей: выбор из 3D/кода должен показывать
+# объект, даже если модель свёрнута. Программный вызов не должен ломать
+# ручное свёртывание стрелкой — EditorUIBuilder вызывает focus_object только
+# когда выбор пришёл НЕ из клика по дереву.
+func focus_object(focus_id: String, need_scroll: bool = true, expand_parents: bool = true) -> bool:
 	var it := _find_item_by_id(focus_id)
 	if it == null:
-		print("🎯 focus_object: '", focus_id, "' НЕ НАЙДЕН в дереве")
+		print("🎯 focus_object: '", focus_id, "' NOT FOUND in the tree")
 		return false
-	print("🎯 focus_object: '", focus_id, "' найден, scroll=", need_scroll)
+	_suppress_selection_signals()
+	print("🎯 focus_object: '", focus_id, "' found, scroll=", need_scroll)
+	if expand_parents:
+		var p: TreeItem = it.get_parent()
+		while p != null:
+			if p != get_root() and p.collapsed:
+				p.collapsed = false
+				var pid: String = _item_id(p)
+				if pid != "":
+					_collapsed_persist.erase(pid)
+			p = p.get_parent()
 	_skip_single_emit = true
 	deselect_all()
 	it.select(0)
+	_set_selected_fields(it)
 	_skip_single_emit = false
 	if need_scroll:
 		scroll_to_item(it)
@@ -337,6 +409,7 @@ func _rebuild_tree():
 	if _updating:
 		return
 	_updating = true
+	_suppress_selection_signals()
 	_finish_edit()
 	
 	# СВЁРНУТОСТЬ МОДЕЛЕЙ ПЕРЕЖИВАЕТ ПЕРЕСТРОЙКУ.
@@ -349,21 +422,15 @@ func _rebuild_tree():
 	
 	clear()
 	hovered_item = null
-	# ДИАГНОСТИКА: что реально лежит в списках на момент отрисовки.
-	# Без неё «модель есть, детей нет» нельзя отличить от «parent_id пуст».
-	var with_pid := 0
-	for b in blocks:
-		if is_instance_valid(b) and str(b.get_meta("parent_id", "")) != "":
-			with_pid += 1
-	print("🌳 rebuild_tree: blocks=", blocks.size(), " with parent_id=", with_pid,
-			" entities=", entities.size(), " scripts=", scripts.size())
-	for b in blocks:
-		if is_instance_valid(b):
-			print("     block ", b.get_meta("id", "?"), " parent_id='",
-					b.get_meta("parent_id", ""), "'")
-	for e in entities:
-		print("     entity ", e.get("Type", "?"), " id=", e.get("Id", "?"),
-				" parent='", e.get("ParentId", ""), "'")
+	# Диагностические построчные print'ы УБРАНЫ: они печатали ВСЕ блоки и
+	# сущности при каждой перестройке дерева (а она идёт при добавлении,
+	# выделении, смене родителя). На большом мире это заметно фризило и
+	# раздувало лог/консоль. При необходимости включайте через переменную.
+	if DEBUG_TREE_LOG:
+		print("🌳 rebuild_tree: blocks=", blocks.size(),
+				" entities=", entities.size(), " scripts=", scripts.size())
+
+	_prepare_tree_indexes()
 	
 	var root = create_item()
 	root.set_text(0, "World")
@@ -414,6 +481,168 @@ func _rebuild_tree():
 		_apply_search_filter()
 	
 	_updating = false
+
+
+func update_all_chunked(new_entities: Array, new_scripts: Array, new_blocks: Array, on_done: Callable = Callable()) -> void:
+	entities = new_entities
+	scripts = new_scripts
+	blocks = new_blocks
+	print("[PERF] SceneExplorer.update_all_chunked: entities=", entities.size(), " scripts=", scripts.size(), " blocks=", blocks.size())
+	_rebuild_tree_chunked(on_done)
+
+
+func _rebuild_tree_chunked(on_done: Callable = Callable()) -> void:
+	if _updating or _tree_chunking:
+		return
+	var t0 := Time.get_ticks_msec()
+	_tree_chunking = true
+	_updating = true
+	_finish_edit()
+	var collapsed_ids := _collect_collapsed_ids()
+	clear()
+	hovered_item = null
+	_prepare_tree_indexes()
+
+	var root = create_item()
+	root.set_text(0, "World")
+	root.set_meta("type", "root")
+
+	var placed := {}
+	var root_seen := {}
+	var jobs: Array = []
+	for e in entities:
+		if typeof(e) != TYPE_DICTIONARY:
+			continue
+		var eid := str(e.get("Id", ""))
+		if eid == "" or root_seen.has(eid):
+			continue
+		if str(e.get("ParentId", "")) == "":
+			root_seen[eid] = true
+			jobs.append({"kind": "entity", "parent": root, "data": e})
+	for e in entities:
+		if typeof(e) != TYPE_DICTIONARY:
+			continue
+		var eid2 := str(e.get("Id", ""))
+		if eid2 == "" or root_seen.has(eid2):
+			continue
+		var pid := str(e.get("ParentId", ""))
+		if pid != "" and _object_exists(pid):
+			continue
+		root_seen[eid2] = true
+		jobs.append({"kind": "entity", "parent": root, "data": e})
+	for block in blocks:
+		if not is_instance_valid(block):
+			continue
+		if str(block.get_meta("parent_id", "")) == "":
+			jobs.append({"kind": "block", "parent": root, "data": block})
+	for s in scripts:
+		if typeof(s) != TYPE_DICTIONARY:
+			continue
+		if str(s.get("ParentId", "")) == "":
+			jobs.append({"kind": "script", "parent": root, "data": s})
+
+	var light_root = create_item()
+	light_root.set_text(0, "Lighting")
+	light_root.set_icon(0, _icon("light"))
+	light_root.set_meta("type", "lighting")
+
+	var cursor := 0
+	var frames := 0
+	while cursor < jobs.size():
+		var stop := mini(cursor + TREE_CHUNK, jobs.size())
+		while cursor < stop:
+			var job: Dictionary = jobs[cursor]
+			cursor += 1
+			var parent_item: TreeItem = job.get("parent")
+			if parent_item == null:
+				continue
+			var kind := str(job.get("kind", ""))
+			if kind == "entity":
+				var e: Dictionary = job.get("data", {})
+				var eid3 := str(e.get("Id", ""))
+				if eid3 == "" or placed.has(eid3):
+					continue
+				var item := _make_entity_item(parent_item, e)
+				if item == null:
+					continue
+				placed[eid3] = true
+				for b in _by_parent_blocks.get(eid3, []):
+					if is_instance_valid(b):
+						jobs.append({"kind": "block", "parent": item, "data": b})
+				for s2 in _by_parent_scripts.get(eid3, []):
+					if typeof(s2) == TYPE_DICTIONARY:
+						jobs.append({"kind": "script", "parent": item, "data": s2})
+				for e2 in _by_parent_entities.get(eid3, []):
+					if typeof(e2) == TYPE_DICTIONARY:
+						jobs.append({"kind": "entity", "parent": item, "data": e2})
+			elif kind == "block":
+				var block = job.get("data")
+				if not is_instance_valid(block):
+					continue
+				var block_item := _make_block_item(parent_item, block)
+				if block_item == null:
+					continue
+				var bid := ""
+				if block.has_meta("id"):
+					bid = str(block.get_meta("id"))
+				for child in _by_parent_blocks.get(bid, []):
+					if is_instance_valid(child):
+						jobs.append({"kind": "block", "parent": block_item, "data": child})
+				for s3 in _by_parent_scripts.get(bid, []):
+					if typeof(s3) == TYPE_DICTIONARY:
+						jobs.append({"kind": "script", "parent": block_item, "data": s3})
+				for e3 in _by_parent_entities.get(bid, []):
+					if typeof(e3) == TYPE_DICTIONARY:
+						var etype := str(e3.get("Type", ""))
+						if ["Light", "Sound", "TextLabel", "ClickDetector", "TouchDetector", "Decal", "PhysicsMove", "Weld", "Value"].has(etype):
+							jobs.append({"kind": "entity", "parent": block_item, "data": e3})
+			elif kind == "script":
+				var s4: Dictionary = job.get("data", {})
+				_append_script_item(parent_item, s4)
+		await get_tree().process_frame
+		frames += 1
+
+	var t_post := Time.get_ticks_msec()
+	_apply_collapsed_ids(collapsed_ids)
+	if search_query != "":
+		_apply_search_filter()
+	var post_ms := Time.get_ticks_msec() - t_post
+	_updating = false
+	_tree_chunking = false
+	print("[PERF] SceneExplorer._rebuild_tree_chunked: jobs=", jobs.size(), " frames=", frames, " post_ms=", post_ms, " total_ms=", Time.get_ticks_msec() - t0)
+	if on_done.is_valid():
+		on_done.call()
+
+
+func _prepare_tree_indexes() -> void:
+	_by_parent_blocks.clear()
+	_by_parent_scripts.clear()
+	_by_parent_entities.clear()
+	_all_object_ids.clear()
+	for b in blocks:
+		if not is_instance_valid(b):
+			continue
+		var bpid := str(b.get_meta("parent_id", ""))
+		if not _by_parent_blocks.has(bpid):
+			_by_parent_blocks[bpid] = []
+		_by_parent_blocks[bpid].append(b)
+		if b.has_meta("id"):
+			_all_object_ids[str(b.get_meta("id"))] = true
+	for s in scripts:
+		if typeof(s) != TYPE_DICTIONARY:
+			continue
+		var spid := str(s.get("ParentId", ""))
+		if not _by_parent_scripts.has(spid):
+			_by_parent_scripts[spid] = []
+		_by_parent_scripts[spid].append(s)
+	for e in entities:
+		if typeof(e) != TYPE_DICTIONARY:
+			continue
+		var epid := str(e.get("ParentId", ""))
+		if not _by_parent_entities.has(epid):
+			_by_parent_entities[epid] = []
+		_by_parent_entities[epid].append(e)
+		_all_object_ids[str(e.get("Id", ""))] = true
 
 
 # Собирает id СВЁРНУТЫХ узлов (модели, блоки с детьми) до перестройки.
@@ -484,13 +713,7 @@ func _item_id(it: TreeItem) -> String:
 func _object_exists(target_id: String) -> bool:
 	if target_id == "":
 		return true
-	for e in entities:
-		if str(e.get("Id", "")) == target_id:
-			return true
-	for b in blocks:
-		if is_instance_valid(b) and b.has_meta("id") and str(b.get_meta("id")) == target_id:
-			return true
-	return false
+	return _all_object_ids.has(target_id)
 
 # Элемент сущности Model/Group + её дети (блоки, скрипты, вложенные сущности)
 func _append_entity_item(parent_item: TreeItem, e: Dictionary, placed: Dictionary):
@@ -498,93 +721,40 @@ func _append_entity_item(parent_item: TreeItem, e: Dictionary, placed: Dictionar
 	if eid == "" or placed.has(eid):
 		return
 	placed[eid] = true
-	var etype := str(e.get("Type", "Model"))
-	var ename := str(e.get("Name", etype))
-	var item := create_item(parent_item)
+	var item := _make_entity_item(parent_item, e)
 	if item == null:
 		return
-	item.set_text(0, ename + " (" + etype + ")")
-	item.set_icon(0, _icon(etype.to_lower()))
-	item.set_meta("type", "entity")
-	item.set_meta("entity_id", eid)
-	item.set_meta("entity_type", etype)
-	item.set_meta("raw_name", ename)
-	# СВЁРНУТОСТЬ НЕ НАВЯЗЫВАЕМ.
-	#
-	# Раньше здесь стояло item.collapsed = false — модель принудительно
-	# раскрывалась при каждой перестройке дерева, и свернуть её было
-	# невозможно: следующий же rebuild возвращал её в развёрнутое
-	# состояние. Теперь свёрнутость восстанавливает _apply_collapsed_ids.
-	if eid == selected_entity_id:
-		item.select(0)
 	
 	# Блоки-дети (ParentId == eid)
-	var kids := 0
-	for block in blocks:
-		if not is_instance_valid(block):
-			continue
-		if str(block.get_meta("parent_id", "")) == eid:
+	for block in _by_parent_blocks.get(eid, []):
+		if is_instance_valid(block):
 			_append_block_item(item, block, placed)
-			kids += 1
-	print("🧩 entity «", ename, "» (", eid, "): ", kids, " child blocks, ",
-			entities.size(), " entities, ", blocks.size(), " blocks in explorer")
 	# Скрипты-дети (ParentId == eid)
-	for s in scripts:
-		if typeof(s) != TYPE_DICTIONARY:
-			continue
-		if str(s.get("ParentId", "")) == eid:
-			_append_script_item(item, s)
+	for s in _by_parent_scripts.get(eid, []):
+		_append_script_item(item, s)
 	# Вложенные сущности
-	for e2 in entities:
-		if str(e2.get("ParentId", "")) == eid:
-			_append_entity_item(item, e2, placed)
+	for e2 in _by_parent_entities.get(eid, []):
+		_append_entity_item(item, e2, placed)
 
 func _append_block_item(parent_item: TreeItem, block, placed: Dictionary):
-	var block_item = create_item(parent_item)
+	var block_item := _make_block_item(parent_item, block)
 	if block_item == null:
 		return
 	var block_id = ""
 	if block.has_meta("id"):
-		block_id = block.get_meta("id")
-	var block_name = "Block"
-	if block.has_meta("name"):
-		block_name = block.get_meta("name")
-	
-	var pos = block.position
-	block_item.set_text(0, block_name + " [" + str(pos.x) + ", " + str(pos.y) + ", " + str(pos.z) + "]")
-	block_item.set_icon(0, _icon_for_shape(str(block.get_meta("type", "Cube"))))
-	block_item.set_meta("type", "block")
-	block_item.set_meta("block_id", block_id)
-	block_item.set_meta("block_ref", block)
-	block_item.set_meta("raw_name", block_name)
-	# НЕ принудительно раскрываем: свёрнутость восстанавливается
-	# в _rebuild_tree через _apply_collapsed_ids. Раньше здесь стояло
-	# collapsed = false, и любой блок с детьми (скрипт/свет) всегда
-	# оказывался развёрнутым — свернуть было невозможно.
+		block_id = str(block.get_meta("id"))
 	
 	# Блоки-дети (ParentId == block_id) — блок-в-блоке, рекурсивно
-	for child in blocks:
-		if not is_instance_valid(child):
-			continue
-		if str(child.get_meta("parent_id", "")) == block_id:
+	for child in _by_parent_blocks.get(str(block_id), []):
+		if is_instance_valid(child):
 			_append_block_item(block_item, child, placed)
 	# Скрипты-дети блока (ParentId == block_id)
-	for s in scripts:
-		if typeof(s) != TYPE_DICTIONARY:
-			continue
-		if str(s.get("ParentId", "")) != block_id:
-			continue
+	for s in _by_parent_scripts.get(str(block_id), []):
 		_append_script_item(block_item, s)
 	# Компоненты блока (Light/Sound/TextLabel/ClickDetector) — дети блока
-	for e in entities:
-		if typeof(e) != TYPE_DICTIONARY:
-			continue
-		if ["Light", "Sound", "TextLabel", "ClickDetector"].has(str(e.get("Type", ""))) \
-				and str(e.get("ParentId", "")) == block_id:
+	for e in _by_parent_entities.get(str(block_id), []):
+		if ["Light", "Sound", "TextLabel", "ClickDetector", "TouchDetector", "Decal", "PhysicsMove", "Weld", "Value"].has(str(e.get("Type", ""))):
 			_append_entity_item(block_item, e, placed)
-	
-	if block_id == selected_id:
-		block_item.select(0)
 
 func _append_script_item(parent_item: TreeItem, s: Dictionary):
 	var s_id = str(s.get("Id", ""))
@@ -601,9 +771,58 @@ func _append_script_item(parent_item: TreeItem, s: Dictionary):
 	if s_id == selected_script_id:
 		s_item.select(0)
 
+func _make_entity_item(parent_item: TreeItem, e: Dictionary) -> TreeItem:
+	var eid := str(e.get("Id", ""))
+	if eid == "":
+		return null
+	var etype := str(e.get("Type", "Model"))
+	var ename := str(e.get("Name", etype))
+	var item := create_item(parent_item)
+	if item == null:
+		return null
+	item.set_text(0, ename)
+	item.set_icon(0, _icon(etype.to_lower()))
+	item.set_meta("type", "entity")
+	item.set_meta("entity_id", eid)
+	item.set_meta("entity_type", etype)
+	item.set_meta("raw_name", ename)
+	if eid == selected_entity_id:
+		item.select(0)
+	return item
+
+
+func _make_block_item(parent_item: TreeItem, block) -> TreeItem:
+	var block_item = create_item(parent_item)
+	if block_item == null:
+		return null
+	var block_id = ""
+	if block.has_meta("id"):
+		block_id = str(block.get_meta("id"))
+	var block_name = "Block"
+	if block.has_meta("name"):
+		block_name = block.get_meta("name")
+	block_item.set_text(0, block_name)
+	block_item.set_icon(0, _icon_for_shape(str(block.get_meta("type", "Cube"))))
+	block_item.set_meta("type", "block")
+	block_item.set_meta("block_id", block_id)
+	block_item.set_meta("block_ref", block)
+	block_item.set_meta("raw_name", block_name)
+	if block_id == selected_id:
+		block_item.select(0)
+	return block_item
+
+
+func _suppress_selection_signals() -> void:
+	_suppress_item_selected_signals = true
+
+func _clear_programmatic_suppression() -> void:
+	_suppress_item_selected_signals = false
+
 func _on_item_selected():
 	if _updating:
 		print("⚠️ _on_item_selected skipped (_updating stuck?)")
+		return
+	if _suppress_item_selected_signals:
 		return
 	# ПРОГРАММНЫЙ ВЫБОР (focus_object) не должен рассылать сигналы:
 	# он вызывается ПОСЛЕ выделения в 3D, и отправка block_selected
@@ -634,6 +853,15 @@ func _count_selected() -> int:
 	return n
 
 func _emit_multi_selection():
+	var ids: Array = _raw_selected_ids()
+	if not ids.is_empty():
+		print("🎯 Explorer -> multi: ", ids)
+		multi_objects_selected.emit(ids)
+
+# Сырой выбор дерева: блоки обычным id, сущности с префиксом "E:".
+# Нужен операциям (Group), чтобы отличить «выбрана модель» от «выбраны
+# отдельные блоки внутри модели».
+func _raw_selected_ids() -> Array:
 	var ids: Array = []
 	var it := get_next_selected(null)
 	while it != null:
@@ -643,15 +871,40 @@ func _emit_multi_selection():
 		elif t == "entity":
 			ids.append("E:" + str(it.get_meta("entity_id", "")))
 		it = get_next_selected(it)
-	if not ids.is_empty():
-		print("🎯 Explorer -> multi: ", ids)
-		multi_objects_selected.emit(ids)
+	return ids
+
+func get_raw_selected_ids() -> Array:
+	return _raw_selected_ids()
+
+func get_selected_script_id() -> String:
+	var it := get_selected()
+	if it != null and str(it.get_meta("type", "")) == "script":
+		var sid := str(it.get_meta("script_id", ""))
+		if sid != "":
+			selected_script_id = sid
+			return sid
+	return ""
+
+func _set_selected_fields(item: TreeItem):
+	selected_id = ""
+	selected_entity_id = ""
+	selected_script_id = ""
+	if item == null:
+		return
+	match str(item.get_meta("type", "")):
+		"block":
+			selected_id = str(item.get_meta("block_id", ""))
+		"entity":
+			selected_entity_id = str(item.get_meta("entity_id", ""))
+		"script":
+			selected_script_id = str(item.get_meta("script_id", ""))
 
 func _sync_and_emit(item: TreeItem):
 	# Во время мультивыбора одиночный выбор не отправляем: он сбросил бы
 	# выделение к одному объекту (см. _multi_selecting).
 	if _multi_selecting:
 		return
+	_set_selected_fields(item)
 	# ПОМЕТКА «ВЫБОР ПРИШЁЛ ОТ КЛИКА В ДЕРЕВЕ».
 	#
 	# _on_block_selected затем зовёт focus_object(), который РАСКРЫВАЕТ
@@ -827,6 +1080,7 @@ func _finish_edit():
 # ------------------------------------------------------------ обработка ввода
 
 func _gui_input(event: InputEvent):
+	_suppress_item_selected_signals = false
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
 		# Страховка от «залипшего» _updating после ошибки внутри _rebuild_tree:
 		# клик пользователя означает, что перестройка давно завершилась, и
@@ -849,11 +1103,13 @@ func _gui_input(event: InputEvent):
 			# объекту. Флаг снимаем ДО отправки списка.
 			if event.ctrl_pressed or event.shift_pressed:
 				_multi_selecting = true
+				_suppress_item_selected_signals = true
 				if clicked.is_selected(0):
 					clicked.deselect(0)
 				else:
 					clicked.select(0)
 				_multi_selecting = false
+				_clear_programmatic_suppression.call_deferred()
 				_emit_multi_selection()
 			else:
 				# Обычный клик.
@@ -865,9 +1121,11 @@ func _gui_input(event: InputEvent):
 					_press_was_multi = true
 				else:
 					_multi_selecting = true
+					_suppress_item_selected_signals = true
 					deselect_all()
 					clicked.select(0)
 					_multi_selecting = false
+					_clear_programmatic_suppression.call_deferred()
 					_sync_and_emit(clicked)
 			# Tree не должен трогать выбор своими правилами
 			accept_event()
@@ -936,17 +1194,25 @@ func _gui_input(event: InputEvent):
 			context_menu.set_item_disabled(ungroup_idx, _context_item_type != "entity")
 		var group_idx := context_menu.get_item_index(CTX_GROUP)
 		if group_idx >= 0:
-			context_menu.set_item_disabled(group_idx, _context_item_type == "entity")
+			var group_entity_ok := true
+			if _context_item_type == "entity":
+				var etype := str(_context_item.get_meta("entity_type", ""))
+				group_entity_ok = etype == "Model" or etype == "Group" or etype == "Folder"
+			context_menu.set_item_disabled(group_idx, not group_entity_ok)
+		var export_idx := context_menu.get_item_index(CTX_EXPORT_MODEL)
+		if export_idx >= 0:
+			context_menu.set_item_disabled(export_idx, _context_item_type != "entity")
+		var save_idx := context_menu.get_item_index(CTX_COPY_PARAMS)
+		if save_idx >= 0:
+			context_menu.set_item_disabled(save_idx,
+					_context_item_type != "block" and _context_item_type != "entity")
+		var children_idx := context_menu.get_item_index(CTX_SELECT_CHILDREN)
+		if children_idx >= 0:
+			context_menu.set_item_disabled(children_idx, _selectable_children(item).is_empty())
+		var parent_idx := context_menu.get_item_index(CTX_SELECT_PARENT)
+		if parent_idx >= 0:
+			context_menu.set_item_disabled(parent_idx, not _is_selectable_parent(item.get_parent()))
 		context_menu.popup(Rect2i(Vector2i(popup_pos), Vector2i.ZERO))
-		# ПЛАВНОЕ ПОЯВЛЕНИЕ МЕНЮ (как палитра цвета, но чуть медленнее).
-		#
-		# PopupMenu — это Window, пункты рисует движок, поэтому прозрачность
-		# недоступна. Анимируем размер: меню раскрывается из 88% высоты.
-		#
-		# Вызываем ПОСЛЕ popup() и ОТЛОЖЕННО: сразу после popup() движок
-		# ещё не рассчитал фактический размер окна, и анимация стартовала
-		# бы от нулевого или неверного значения.
-		PopupFade.popup_menu_fade.call_deferred(context_menu)
 		accept_event()
 		return
 	
@@ -977,19 +1243,37 @@ func _on_context_action(id: int):
 		return
 	# Тип сущности: Model/Light + компоненты Sound/TextLabel/ClickDetector.
 	if id == CTX_ADD_MODEL or id == CTX_ADD_LIGHT or id == CTX_ADD_SOUND \
-			or id == CTX_ADD_TEXT or id == CTX_ADD_CLICK:
+			or id == CTX_ADD_TEXT or id == CTX_ADD_CLICK or id == CTX_ADD_TOUCH \
+			or id == CTX_ADD_DECAL or id == CTX_ADD_PHYSICSMOVE or id == CTX_ADD_WELD \
+			or id == CTX_ADD_VALUE:
 		entity_add_requested.emit({
 			CTX_ADD_MODEL: "Model",
 			CTX_ADD_LIGHT: "Light",
 			CTX_ADD_SOUND: "Sound",
 			CTX_ADD_TEXT: "TextLabel",
-			CTX_ADD_CLICK: "ClickDetector"
+			CTX_ADD_CLICK: "ClickDetector",
+			CTX_ADD_TOUCH: "TouchDetector",
+			CTX_ADD_DECAL: "Decal",
+			CTX_ADD_PHYSICSMOVE: "PhysicsMove",
+			CTX_ADD_WELD: "Weld",
+			CTX_ADD_VALUE: "Value"
 		}[id])
 		return
 	if id == CTX_GROUP:
-		# Группировка выделения создаёт MODEL (раньше — Group).
-		if _context_item_type != "entity":
+		# Группировка выделения создаёт MODEL (раньше — Group). Модели и
+		# папки тоже можно вкладывать в новую модель (Model into Model).
+		var can_group: bool = _context_item_type != "entity"
+		if _context_item_type == "entity":
+			var etype := str(_context_item.get_meta("entity_type", ""))
+			can_group = etype == "Model" or etype == "Group" or etype == "Folder"
+		if can_group:
 			group_selection_requested.emit()
+		return
+	if id == CTX_SELECT_CHILDREN:
+		_select_children_of(_context_item)
+		return
+	if id == CTX_SELECT_PARENT:
+		_select_parent_of(_context_item)
 		return
 	if _context_item_type == "block":
 		_handle_block_action(id)
@@ -1001,6 +1285,72 @@ func _on_context_action(id: int):
 		if id == CTX_SCRIPT_NEW:
 			# ПКМ по корню/группе — мировой скрипт
 			script_new_requested.emit("")
+
+# Может ли строка быть родителем для Select Parent: блок или Model/Group.
+func _is_selectable_parent(item: TreeItem) -> bool:
+	if item == null or not is_instance_valid(item):
+		return false
+	var t := str(item.get_meta("type", ""))
+	if t == "block":
+		return true
+	if t == "entity":
+		var etype := str(item.get_meta("entity_type", ""))
+		return etype == "Model" or etype == "Group"
+	return false
+
+
+# Прямые дети объекта, которые имеет смысл выделять: блоки и вложенные
+# Model/Group. Компоненты (Light/Sound/TextLabel/...) и скрипты пропускаем —
+# они не двигаются как обычные объекты.
+func _selectable_children(item: TreeItem) -> Array:
+	var out: Array = []
+	if item == null or not is_instance_valid(item):
+		return out
+	var ch := item.get_first_child()
+	while ch != null:
+		var t := str(ch.get_meta("type", ""))
+		if t == "block":
+			out.append(ch)
+		elif t == "entity":
+			var etype := str(ch.get_meta("entity_type", ""))
+			if etype == "Model" or etype == "Group":
+				out.append(ch)
+		ch = ch.get_next()
+	return out
+
+
+# Select Children: выделяет всех прямых детей (блоки и вложенные модели).
+func _select_children_of(item: TreeItem) -> void:
+	var children := _selectable_children(item)
+	if children.is_empty():
+		return
+	_multi_selecting = true
+	deselect_all()
+	for ch in children:
+		ch.select(0)
+	_multi_selecting = false
+	if children.size() == 1:
+		_sync_and_emit(children[0])
+		return
+	selected_id = ""
+	selected_entity_id = ""
+	selected_script_id = ""
+	_emit_multi_selection()
+
+
+# Select Parent: выделяет родительский блок/модель текущего элемента.
+func _select_parent_of(item: TreeItem) -> void:
+	if item == null or not is_instance_valid(item):
+		return
+	var parent_item := item.get_parent()
+	if not _is_selectable_parent(parent_item):
+		return
+	_multi_selecting = true
+	deselect_all()
+	parent_item.select(0)
+	_multi_selecting = false
+	_sync_and_emit(parent_item)
+
 
 func _handle_block_action(id: int):
 	match id:
@@ -1014,13 +1364,15 @@ func _handle_block_action(id: int):
 			block_duplicate_requested.emit(_context_item_id, false)
 		CTX_CP_ORIG:
 			block_duplicate_requested.emit(_context_item_id, true)
+		CTX_DUPLICATE:
+			block_duplicate_requested.emit(_context_item_id, true)
 		CTX_RENAME:
 			# Инлайн-ренейм прямо в дереве (текстбокс вместо имени)
 			_start_inline_rename(_context_item)
 		CTX_REMOVE:
 			block_remove_requested.emit(_context_item_id)
 		CTX_COPY_PARAMS:
-			block_copy_params_requested.emit(_context_item_id)
+			object_save_json_requested.emit(_context_item_id)
 		CTX_SCRIPT_NEW:
 			# Новый скрипт-ребёнок блока (как в Roblox Studio)
 			script_new_requested.emit(_context_item_id)
@@ -1029,6 +1381,16 @@ func _handle_script_action(id: int):
 	match id:
 		CTX_SCRIPT_NEW:
 			script_new_requested.emit(_context_parent_id)
+		CTX_COPY:
+			script_copy_requested.emit(_context_item_id)
+		CTX_PASTE:
+			script_paste_requested.emit(_context_parent_id)
+		CTX_CUT:
+			script_cut_requested.emit(_context_item_id)
+		CTX_CP:
+			script_duplicate_requested.emit(_context_item_id)
+		CTX_DUPLICATE:
+			script_duplicate_requested.emit(_context_item_id)
 		CTX_RENAME:
 			# Инлайн-ренейм прямо в дереве
 			_start_inline_rename(_context_item)
@@ -1055,30 +1417,42 @@ func _handle_entity_action(id: int):
 		CTX_CP, CTX_CP_ORIG:
 			# Копия модели: сама сущность + все её блоки/вложенные модели
 			entity_duplicate_requested.emit(_context_item_id)
+		CTX_DUPLICATE:
+			entity_duplicate_requested.emit(_context_item_id)
 		CTX_UNGROUP:
 			# Разгруппировать: блоки/вложенные сущности — родителю, сама удаляется
 			entity_ungroup_requested.emit(_context_item_id)
 		CTX_SCRIPT_NEW:
 			# Новый скрипт-ребёнок сущности (как у блока)
 			script_new_requested.emit(_context_item_id)
+		CTX_EXPORT_MODEL:
+			entity_export_requested.emit(_context_item_id)
+		CTX_COPY_PARAMS:
+			object_save_json_requested.emit(_context_item_id)
 
 func select_block(block_id: String):
 	if _updating:
 		return
+	_suppress_selection_signals()
 	selected_id = block_id
 	selected_entity_id = ""
-	# Программный select() в SELECT_MULTI ДОБАВЛЯЕТ строку к выбору, не
-	# снимая старые — сначала очищаем, иначе копятся «синие» выделения.
+	selected_script_id = ""
+	_skip_single_emit = true
 	deselect_all()
 	_select_item_by_id(get_root(), block_id, "block")
+	_skip_single_emit = false
 
 func select_entity(entity_id: String):
 	if _updating:
 		return
+	_suppress_selection_signals()
 	selected_entity_id = entity_id
 	selected_id = ""
+	selected_script_id = ""
+	_skip_single_emit = true
 	deselect_all()
 	_select_item_by_id(get_root(), entity_id, "entity")
+	_skip_single_emit = false
 
 
 # Подсветить НЕСКОЛЬКО строк сразу (мультивыбор из 3D-вьюпорта).
@@ -1089,14 +1463,37 @@ func select_entity(entity_id: String):
 func select_ids(ids: Array):
 	if _updating:
 		return
+	_suppress_selection_signals()
 	_multi_selecting = true
 	deselect_all()
+	# ОДИН обход дерева строит карту id -> строка. Раньше для каждого id
+	# заново рекурсивно искали по всему дереву (O(M×N)) — при выделении
+	# сотен объектов это давало заметный лаг.
+	var block_items: Dictionary = {}
+	var entity_items: Dictionary = {}
+	var stack: Array = []
+	var r := get_root()
+	if r != null:
+		stack.append(r)
+	while not stack.is_empty():
+		var it = stack.pop_back()
+		var t := str(it.get_meta("type", ""))
+		if t == "block":
+			block_items[str(it.get_meta("block_id", ""))] = it
+		elif t == "entity":
+			entity_items[str(it.get_meta("entity_id", ""))] = it
+		for c in it.get_children():
+			stack.append(c)
 	for raw in ids:
 		var sid := str(raw)
 		if sid.begins_with("E:"):
-			_select_item_by_id(get_root(), sid.substr(2), "entity")
+			var ei = entity_items.get(sid.substr(2))
+			if ei != null:
+				ei.select(0)
 		else:
-			_select_item_by_id(get_root(), sid, "block")
+			var bi = block_items.get(sid)
+			if bi != null:
+				bi.select(0)
 	# Флаг снимаем ОТЛОЖЕННО.
 	#
 	# Tree испускает item_selected не в момент select(), а позже — в конце
@@ -1113,6 +1510,7 @@ func select_ids(ids: Array):
 		else:
 			selected_id = first
 			selected_entity_id = ""
+		selected_script_id = ""
 
 
 # Снимает флаг мультивыбора в конце кадра — после отложенных сигналов Tree.
@@ -1146,12 +1544,16 @@ func _get_drag_data(at_position: Vector2):
 				ids.append(str(it.get_meta("block_id", "")))
 			elif t == "entity":
 				ids.append("E:" + str(it.get_meta("entity_id", "")))
+			elif t == "script":
+				ids.append("S:" + str(it.get_meta("script_id", "")))
 	else:
 		var t := str(item.get_meta("type", ""))
 		if t == "block":
 			ids.append(str(item.get_meta("block_id", "")))
 		elif t == "entity":
 			ids.append("E:" + str(item.get_meta("entity_id", "")))
+		elif t == "script":
+			ids.append("S:" + str(item.get_meta("script_id", "")))
 	if ids.is_empty():
 		return null
 	var preview := Label.new()
@@ -1188,8 +1590,45 @@ func _drop_data(at_position: Vector2, data):
 			# Блок может быть родителем: дроп на блок делает его родителем
 			# (блок-в-блоке, как парт под партом в Roblox).
 			parent_id = str(target.get_meta("block_id", ""))
+		elif t == "script":
+			# Дроп НА скрипт означает «в того же родителя, что и скрипт»:
+			# скрипт — лист дерева, детей у него быть не может.
+			parent_id = _script_parent_id(str(target.get_meta("script_id", "")))
 	# Дроп на скрипт/корень = в мир ("").
 	reparent_requested.emit(ids, parent_id)
+
+
+# Родитель скрипта. Нужен, когда бросают объект НА строку скрипта: скрипт
+# не может иметь детей, поэтому объект уходит туда же, где лежит скрипт.
+func _script_parent_id(script_id: String) -> String:
+	for s in scripts:
+		if str(s.get("Id", "")) == script_id:
+			return str(s.get("ParentId", ""))
+	return ""
+
+
+# Что удалять по Delete: выбранные в Explorer элементы. Скрипт/сущность/блок
+# различаются по типу пункта дерева — благодаря этому Delete по скрипту
+# удаляет сам скрипт, а не его родительский блок.
+func selected_delete_targets() -> Array:
+	var out: Array = []
+	var it := get_next_selected(null)
+	while it != null:
+		var t := str(it.get_meta("type", ""))
+		if t == "script":
+			var sid := str(it.get_meta("script_id", ""))
+			if sid != "":
+				out.append({"type": "script", "id": sid})
+		elif t == "entity":
+			var eid := str(it.get_meta("entity_id", ""))
+			if eid != "":
+				out.append({"type": "entity", "id": eid})
+		elif t == "block":
+			var bid := str(it.get_meta("block_id", ""))
+			if bid != "":
+				out.append({"type": "block", "id": bid})
+		it = get_next_selected(it)
+	return out
 
 
 func set_search_query(q: String) -> void:

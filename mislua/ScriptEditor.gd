@@ -22,6 +22,7 @@ var _debug_rt: MisLuaRuntime
 var code_edit: CodeEdit
 var script_name_label: Label
 var menu_btn: MenuButton
+var server_check: CheckBox
 var hint_label: Label
 # Панель ошибок внизу редактора (красным) — live-валидация и ошибки Run
 var error_panel: PanelContainer
@@ -91,6 +92,15 @@ func _build_ui():
 	script_name_label.add_theme_color_override("font_color", Color(0.95, 0.95, 1.0))
 	script_name_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	header.add_child(script_name_label)
+
+	server_check = CheckBox.new()
+	server_check.text = "Server script"
+	server_check.tooltip_text = "Run this script only on the host/server. Unchecked = run locally on every client."
+	server_check.focus_mode = Control.FOCUS_NONE
+	server_check.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	server_check.add_theme_font_size_override("font_size", 12)
+	server_check.toggled.connect(_on_server_toggled)
+	header.add_child(server_check)
 
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -257,6 +267,8 @@ func open_script(script_id: String):
 	_current_script_id = script_id
 	script_name_label.text = str(s.get("Name", "Script"))
 	code_edit.text = str(s.get("Source", ""))
+	if server_check != null:
+		server_check.set_pressed_no_signal(bool(s.get("Server", false)))
 	_update_ui()
 	_validate_current()
 
@@ -275,6 +287,8 @@ func _update_ui():
 	var has := _current_script_id != ""
 	code_edit.editable = has
 	menu_btn.disabled = not has
+	if server_check != null:
+		server_check.disabled = not has
 	hint_label.visible = not has
 
 func _find_script(script_id: String) -> Dictionary:
@@ -549,6 +563,14 @@ func _sync_from_editor():
 	if gm == null or not gm.has_method("update_script"):
 		return
 	gm.update_script(_current_script_id, {"Source": code_edit.text})
+
+func _on_server_toggled(pressed: bool):
+	if _current_script_id == "":
+		return
+	var gm = _game_main()
+	if gm != null and gm.has_method("update_script"):
+		gm.update_script(_current_script_id, {"Server": pressed})
+
 
 func _on_save():
 	if _current_script_id == "":

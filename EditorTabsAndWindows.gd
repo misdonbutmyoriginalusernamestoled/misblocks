@@ -16,6 +16,10 @@ var tab_script_btn: Button = null
 var console: Window = null
 var settings_window: Window = null
 var fps_label: Label = null
+var _gpu_name := ""
+# Первые полтора секунды после старта счётчик врёт (шейдеры/загрузка сцены),
+# поэтому цифры не показываем — иначе видно пугающее «1 FPS».
+var _fps_start_ms := 0
 
 var rename_dialog: AcceptDialog = null
 var rename_line: LineEdit = null
@@ -194,6 +198,8 @@ func ensure_fps_label() -> void:
 	fps_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	fps_label.set_anchors_preset(Control.PRESET_TOP_LEFT)
 	fps_label.position = Vector2(8, 6)
+	_fps_start_ms = Time.get_ticks_msec()
+	_gpu_name = RenderingServer.get_video_adapter_name()
 	var host: Control = (builder.layout.viewport_panel_ref if (builder != null and builder.layout != null) else builder)
 	if host != null:
 		host.add_child(fps_label)
@@ -207,5 +213,8 @@ func set_fps_counter_visible(enabled: bool) -> void:
 func update_fps_counter() -> void:
 	if fps_label == null or not is_instance_valid(fps_label) or not fps_label.visible:
 		return
+	if Time.get_ticks_msec() - _fps_start_ms < 1500:
+		fps_label.text = ""
+		return
 	var fps := Engine.get_frames_per_second()
-	fps_label.text = "%d FPS" % fps
+	fps_label.text = "%d FPS\n%s" % [fps, _gpu_name]

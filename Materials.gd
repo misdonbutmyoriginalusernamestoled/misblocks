@@ -25,6 +25,9 @@ const LIST := [
 	"Wood",
 	"Grass",
 	"Wool",
+	"Granite",
+	"Dried Mud",
+	"Platform Edge Line",
 	"Glass",
 	"Neon",
 ]
@@ -37,12 +40,25 @@ const TEXTURE_FILES := {
 	"Wood": "textures/wood.png",
 	"Grass": "textures/grass.png",
 	"Wool": "textures/wool.png",
+	"Granite": "textures/granite.png",
+	"Dried Mud": "textures/dried mud.png",
+	"Platform Edge Line": "textures/platform edge line.png",
 }
 
 # Маска раствора для кирпича (белое = раствор). Отдельный файл, чтобы
 # раствор оставался нейтральным при любой окраске кирпича.
 const MORTAR_FILES := {
 	"Bricks": "textures/bricks_mortar.png",
+}
+
+# Масштаб тайла для отдельных материалов: 1.0 = один тайл на метр.
+# Новые крупные текстуры (гранит, сухая грязь, кромка платформы) имеют
+# мелкий рисунок, поэтому на блоке они выглядят «сыпью». 0.5 = один тайл
+# на 2 метра, 0.35 — примерно на 2.9 метра.
+const TEXTURE_SCALE := {
+	"Granite": 0.5,
+	"Dried Mud": 0.5,
+	"Platform Edge Line": 0.35,
 }
 
 # Цвет раствора кирпичей (фиксированный, не тинтуется)
@@ -70,7 +86,7 @@ static func apply(mat: BaseMaterial3D, name: String, block_size: Vector3 = Vecto
 	# Обычные материалы: текстура + триангулярная проекция
 	if tex_path != "res://" and ResourceLoader.exists(tex_path):
 		mat.albedo_texture = load(tex_path)
-		_set_triplanar_world(mat, block_size)
+		_set_triplanar_world(mat, block_size, name)
 	_apply_surface_params(mat, name)
 	return mat
 
@@ -79,6 +95,12 @@ static func apply(mat: BaseMaterial3D, name: String, block_size: Vector3 = Vecto
 # Вынесены отдельно, потому что вызываются и с текстурой, и без неё
 # (plain-режим для частей аватара).
 static func _apply_surface_params(mat: BaseMaterial3D, name: String) -> void:
+	# Классический Roblox: у пластика есть лёгкий блик, но не «мокрый»
+	# металлический. Раньше блики давали белые пятна ЛАМПЫ-шарики; шарики
+	# убраны, поэтому теперь включаем умеренный specular.
+	mat.specular_mode = BaseMaterial3D.SPECULAR_SCHLICK_GGX
+	mat.metallic = 0.0
+	mat.metallic_specular = 0.0
 	match name:
 		"Smooth":
 			# Гладкая поверхность без текстуры (чистый цвет, мягкий блик)
@@ -112,6 +134,21 @@ static func _apply_surface_params(mat: BaseMaterial3D, name: String) -> void:
 			mat.metallic = 0.0
 			mat.roughness = 1.0
 			mat.metallic_specular = 0.0
+		"Granite":
+			mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
+			mat.metallic = 0.0
+			mat.roughness = 0.82
+			mat.metallic_specular = 0.18
+		"Dried Mud":
+			mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
+			mat.metallic = 0.0
+			mat.roughness = 1.0
+			mat.metallic_specular = 0.0
+		"Platform Edge Line":
+			mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
+			mat.metallic = 0.0
+			mat.roughness = 0.72
+			mat.metallic_specular = 0.28
 		"Glass":
 			mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
 			mat.metallic = 0.0
@@ -143,6 +180,10 @@ static func _apply_surface_params(mat: BaseMaterial3D, name: String) -> void:
 			mat.metallic = 0.0
 			mat.roughness = 0.8
 			mat.metallic_specular = 0.5
+	# Ограничиваем силу блика: полные 0.5–1.0 дают заметные белые пятна
+	# на солнце, а нам нужен мягкий пластиковый отблеск.
+	if mat.metallic_specular > 0.3:
+		mat.metallic_specular = 0.3
 
 # Проверка, что имя — известный материал (для скриптов и панели)
 static func is_valid(name: String) -> bool:
@@ -171,7 +212,8 @@ static func enable_glow(env: Environment) -> void:
 # РЕШЕНИЕ. Проекция локальная (узор привязан к блоку), но uv1_scale
 # домножается на размер блока: тайл остаётся ~1 метр независимо от размера.
 # Узор едет с блоком И сохраняет масштаб.
-static func _set_triplanar_world(mat: BaseMaterial3D, block_size: Vector3 = Vector3.ONE) -> void:
+static func _set_triplanar_world(mat: BaseMaterial3D, block_size: Vector3 = Vector3.ONE,
+		material_name: String = "") -> void:
 	mat.uv1_triplanar = true
 	mat.uv1_world_triplanar = false
 	# Размер блока не может быть нулевым: деление/умножение на ноль даёт
@@ -179,9 +221,11 @@ static func _set_triplanar_world(mat: BaseMaterial3D, block_size: Vector3 = Vect
 	var sx: float = maxf(absf(block_size.x), 0.001)
 	var sy: float = maxf(absf(block_size.y), 0.001)
 	var sz: float = maxf(absf(block_size.z), 0.001)
-	# Один тайл на метр по каждой оси: у блока 1x1x1 масштаб 1 (один тайл),
-	# у блока 3x1x1 — три тайла по X.
-	mat.uv1_scale = Vector3(sx, sy, sz)
+	# Один тайл на метр по каждой оси, с поправкой TEXTURE_SCALE для
+	# крупных материалов. У блока 3x1x1 при scale=1 — три тайла по X.
+	var tile: float = float(TEXTURE_SCALE.get(material_name, 1.0))
+	mat.set_meta("mb_texture_scale", tile)
+	mat.uv1_scale = Vector3(sx, sy, sz) * tile
 	# Имя из Godot 3.x — triplanar_sharpness — в Godot 4 не существует:
 	# движок писал «remapped parameter not found» и на КАЖДОМ применении
 	# материала уходил в перепаковку параметров. В Godot 4 свойство
@@ -208,7 +252,8 @@ static func refresh_uv_scale(mat: Material, block_size: Vector3) -> bool:
 	var sx: float = maxf(absf(block_size.x), 0.001)
 	var sy: float = maxf(absf(block_size.y), 0.001)
 	var sz: float = maxf(absf(block_size.z), 0.001)
-	m.uv1_scale = Vector3(sx, sy, sz)
+	var tile: float = float(m.get_meta("mb_texture_scale", 1.0))
+	m.uv1_scale = Vector3(sx, sy, sz) * tile
 	return true
 
 

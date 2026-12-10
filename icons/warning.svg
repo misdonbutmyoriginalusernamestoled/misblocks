@@ -5,36 +5,13 @@
    viewBox="0 0 16 16"
    version="1.1"
    id="svg3"
-   sodipodi:docname="warning.svg"
-   inkscape:version="1.4.4 (dcaf3e7, 2026-05-05)"
-   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
-   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
    xmlns:xlink="http://www.w3.org/1999/xlink"
    xmlns="http://www.w3.org/2000/svg"
    xmlns:svg="http://www.w3.org/2000/svg">
-  <sodipodi:namedview
-     id="namedview3"
-     pagecolor="#505050"
-     bordercolor="#ffffff"
-     borderopacity="1"
-     inkscape:showpageshadow="0"
-     inkscape:pageopacity="0"
-     inkscape:pagecheckerboard="1"
-     inkscape:deskcolor="#505050"
-     inkscape:zoom="90.509668"
-     inkscape:cx="1.2871553"
-     inkscape:cy="7.2312717"
-     inkscape:window-width="2560"
-     inkscape:window-height="1494"
-     inkscape:window-x="-11"
-     inkscape:window-y="-11"
-     inkscape:window-maximized="1"
-     inkscape:current-layer="svg3" />
   <defs
      id="defs2">
     <linearGradient
-       id="linearGradient5"
-       inkscape:collect="always">
+       id="linearGradient5">
       <stop
          style="stop-color:#fcea29;stop-opacity:1;"
          offset="0"
@@ -45,8 +22,7 @@
          id="stop6" />
     </linearGradient>
     <linearGradient
-       id="linearGradient1"
-       inkscape:collect="always">
+       id="linearGradient1">
       <stop
          style="stop-color:#baaa02;stop-opacity:1;"
          offset="0"
@@ -74,7 +50,6 @@
          id="stop2" />
     </linearGradient>
     <linearGradient
-       inkscape:collect="always"
        xlink:href="#linearGradient1"
        id="linearGradient4"
        x1="1.7248414"
@@ -83,7 +58,6 @@
        y2="2.2258403"
        gradientUnits="userSpaceOnUse" />
     <linearGradient
-       inkscape:collect="always"
        xlink:href="#linearGradient5"
        id="linearGradient6"
        x1="9.2083464"
@@ -93,32 +67,14 @@
        gradientUnits="userSpaceOnUse" />
   </defs>
   <path
-     sodipodi:type="star"
      style="fill:url(#linearGradient4);stroke:#bb9700;stroke-width:0.41;fill-opacity:1;stroke-opacity:1"
      id="path1"
-     inkscape:flatsided="true"
-     sodipodi:sides="3"
-     sodipodi:cx="3.2261746"
-     sodipodi:cy="13.236155"
-     sodipodi:r1="9.5733442"
-     sodipodi:r2="4.7866721"
-     sodipodi:arg1="-1.5707963"
-     sodipodi:arg2="-0.52359878"
-     inkscape:rounded="0"
-     inkscape:randomized="0"
      d="m 3.2261748,3.6628103 8.2907592,14.3600167 -16.5815188,-1e-6 z"
-     inkscape:transform-center-y="-2.2876621"
      transform="matrix(0.76655944,0,0,0.95584653,5.5778674,-2.5257777)" />
-  <text
-     xml:space="preserve"
-     style="font-style:normal;font-variant:normal;font-weight:normal;font-stretch:normal;font-size:11.9451px;font-family:Montserrat;-inkscape-font-specification:Montserrat;writing-mode:lr-tb;direction:ltr;fill:#3e2d00;fill-opacity:1;stroke:#3e2d00;stroke-width:0;stroke-dasharray:none;stroke-opacity:1"
-     x="6.4105139"
-     y="13.004887"
+  <path
+     d="M 7.6289141,10.496416 7.4616827,4.6433167 H 8.465071 L 8.2858946,10.496416 Z m 0.3344628,2.568196 q -0.2627922,0 -0.4539138,-0.179176 -0.1791765,-0.191122 -0.1791765,-0.441969 0,-0.262792 0.1791765,-0.430024 0.1911216,-0.179176 0.4539138,-0.179176 0.2747373,0 0.4419686,0.179176 0.1791765,0.167232 0.1791765,0.430024 0,0.250847 -0.1791765,0.441969 -0.1672313,0.179176 -0.4419686,0.179176 z"
      id="text4"
-     transform="scale(1.0046025,0.99541861)"><tspan
-       sodipodi:role="line"
-       id="tspan4"
-       x="6.4105139"
-       y="13.004887"
-       style="font-style:normal;font-variant:normal;font-weight:normal;font-stretch:normal;font-family:Montserrat;-inkscape-font-specification:Montserrat;fill:#3e2d00;fill-opacity:1;stroke:#3e2d00;stroke-width:0;stroke-dasharray:none;stroke-opacity:1">!</tspan></text>
+     style="font-size:11.9451px;font-family:Montserrat;-inkscape-font-specification:Montserrat;fill:#3e2d00;stroke:#3e2d00;stroke-width:0"
+     transform="scale(1.0046025,0.99541861)"
+     aria-label="!" />
 </svg>

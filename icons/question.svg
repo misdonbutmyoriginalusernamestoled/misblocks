@@ -5,30 +5,8 @@
    viewBox="0 0 16 16"
    version="1.1"
    id="svg2"
-   sodipodi:docname="question.svg"
-   inkscape:version="1.4.4 (dcaf3e7, 2026-05-05)"
-   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
-   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
    xmlns="http://www.w3.org/2000/svg"
    xmlns:svg="http://www.w3.org/2000/svg">
-  <sodipodi:namedview
-     id="namedview2"
-     pagecolor="#505050"
-     bordercolor="#ffffff"
-     borderopacity="1"
-     inkscape:showpageshadow="0"
-     inkscape:pageopacity="0"
-     inkscape:pagecheckerboard="1"
-     inkscape:deskcolor="#505050"
-     inkscape:zoom="53.607533"
-     inkscape:cx="6.5196061"
-     inkscape:cy="5.9786374"
-     inkscape:window-width="2560"
-     inkscape:window-height="1494"
-     inkscape:window-x="-11"
-     inkscape:window-y="-11"
-     inkscape:window-maximized="1"
-     inkscape:current-layer="svg2" />
   <defs
      id="defs2">
     <linearGradient
@@ -58,16 +36,10 @@
      stroke-width="0.9"
      id="circle2"
      style="stroke:#12107a;stroke-opacity:1" />
-  <text
-     xml:space="preserve"
-     style="font-size:11.8309px;font-family:Montserrat;-inkscape-font-specification:Montserrat;writing-mode:lr-tb;direction:ltr;fill:#ffffff;stroke:#ffffff;stroke-width:0.295772;stroke-linecap:square;stroke-dasharray:none;stroke-opacity:1"
-     x="5.1156769"
-     y="12.023774"
+  <path
+     d="m 7.8959384,9.5392851 q 0,-0.4968978 0.1538017,-0.8518248 Q 8.2153727,8.3325333 8.4519907,8.0604226 8.7004396,7.7883119 8.9725503,7.5516939 9.2564919,7.3150759 9.5049409,7.0784579 9.7533898,6.830009 9.9071915,6.5460674 10.060993,6.2502949 10.060993,5.8598751 q 0,-0.6388686 -0.4968976,-1.0411192 -0.4968979,-0.4022506 -1.4078772,-0.4022506 -0.7571776,0 -1.3132299,0.2484489 -0.5560523,0.236618 -0.946472,0.709854 L 5.2694786,4.9015722 Q 5.7427146,4.3100272 6.4880613,3.9905929 7.233408,3.6711586 8.2153727,3.6711586 q 0.828163,0 1.431539,0.2484489 0.6152063,0.2484489 0.9464723,0.709854 0.343096,0.4614051 0.343096,1.1002737 0,0.5087288 -0.165633,0.8754867 -0.153802,0.354927 -0.40225,0.6388686 Q 10.131979,7.5162012 9.848037,7.7646501 9.5759263,8.0012681 9.3274773,8.249717 9.0790284,8.4981659 8.9252267,8.8057693 8.771425,9.1133727 8.771425,9.5392851 Z m 0.4377433,2.5436439 q -0.2484489,0 -0.4377433,-0.177464 -0.1774635,-0.189294 -0.1774635,-0.437743 0,-0.26028 0.1774635,-0.425913 0.1892944,-0.177463 0.4377433,-0.177463 0.2721107,0 0.4495742,0.177463 0.1774635,0.165633 0.1774635,0.425913 0,0.248449 -0.1774635,0.437743 -0.1774635,0.177464 -0.4495742,0.177464 z"
      id="text1"
-     transform="scale(0.98541693,1.0147989)"><tspan
-       sodipodi:role="line"
-       id="tspan1"
-       x="5.1156769"
-       y="12.023774"
-       style="stroke-width:0.295772">?</tspan></text>
+     style="font-size:11.8309px;font-family:Montserrat;-inkscape-font-specification:Montserrat;fill:#ffffff;stroke:#ffffff;stroke-width:0.295772;stroke-linecap:square"
+     transform="scale(0.98541693,1.0147989)"
+     aria-label="?" />
 </svg>

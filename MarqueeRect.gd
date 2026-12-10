@@ -1,8 +1,4 @@
 extends Control
-
-func set_rect(rect: Rect2):
-    _rect = rect
-    queue_redraw()
 class_name MarqueeRect
 
 # ==================== MarqueeRect.gd ====================
@@ -15,6 +11,23 @@ var _rect := Rect2()
 
 func _init():
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+# Рамка по двум углам: так её и вызывает EditorViewportInteraction
+# (set_rect(старт, текущая)). Раньше функция принимала один Rect2, и drag-select
+# падал с «Invalid call to function 'set_rect' … Expected 1 argument(s)».
+func set_rect(a: Vector2, b: Vector2) -> void:
+	_rect = Rect2(
+		Vector2(minf(a.x, b.x), minf(a.y, b.y)),
+		Vector2(absf(b.x - a.x), absf(b.y - a.y))
+	)
+	active = true
+	queue_redraw()
+
+# Вариант с готовым прямоугольником — для кода, который считает его сам.
+func set_rect2d(rect: Rect2) -> void:
+	_rect = rect
+	active = true
+	queue_redraw()
 
 # Показать рамку (rect — в локальных координатах контрола)
 func show_marquee(r: Rect2):

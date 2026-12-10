@@ -49,7 +49,9 @@ func _input(event):
 			var right = camera.global_transform.basis.x
 			var up = camera.global_transform.basis.y
 			var dist = maxf(camera.global_position.length(), 1.0)
-			camera.position += (-right * event.relative.x - up * event.relative.y) * dist * 0.002
+			# Вертикаль инвертирована: движение мыши вверх поднимает вид,
+			# как в Blender/Roblox Studio, а не опускает его.
+			camera.position += (-right * event.relative.x + up * event.relative.y) * dist * 0.002
 			return
 		# Вращение камеры (орбита) — правая кнопка
 		if Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):

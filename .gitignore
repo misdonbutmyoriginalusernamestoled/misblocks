@@ -1,23 +1,51 @@
-# Godot 4+ specific ignores
+# Godot-generated files
 .godot/
 *.translation
+*.translation.remap
 
-# Exported builds
+# Exported builds and packages
 build/
 export/
+play/
+installer/payload/
+installer/out/
+android/build/
+android/.build_version
+android/.gradle/
+*.apk
+*.aab
+*.pck
+*.app
+
+# Deployment output
+deploy/backups/
+deploy/logs/
+logs/
+
+# Local agent/tooling state
+.localforge/
+__pycache__/
+.venv/
+venv/
+node_modules/
 
 # Editor / OS junk
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# Local agent tooling (rules/config are tracked, index/cache are not)
-.localforge/index.db
-.localforge/chat_history.json
-
-# Backups and scratch files kept out of the project tree
-_trash/
-*.backup
-*.bak
+*.log
 *.tmp
+*.bak
+*.backup
 *.depren
+*.highlight.json
+
+# Secrets and local credentials
+.env
+.env.*
+!.env.example
+*.secret
+*.key
+*.pem
+credentials.*
+resetpassword.txt

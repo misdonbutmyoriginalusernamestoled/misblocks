@@ -20,6 +20,10 @@ var drag_block_initial_pos = Vector3.ZERO
 var drag_blocks: Array = []
 var drag_initial_positions: Array = []
 var is_dragging = false
+# Открыт ли шаг истории именно ЭТОГО драга. Нужен, чтобы отпускание мыши
+# закрывало только свой шаг и ровно один раз: два пути завершения
+# (_process и _input) не должны трогать историю повторно.
+var _undo_step_open := false
 # ---- ЗАЩИТА ОТ СЛУЧАЙНОГО ДРАГА ----
 # При клике по стрелке драг раньше начинался СРАЗУ: стрелка «захватывалась»
 # и блок следовал за малейшим сдвигом мыши. Любой щелчок с дрожью руки
@@ -386,12 +390,15 @@ func _snap_neighbors(moving: Node) -> Array:
 		# Пропускаем остальные двигаемые блоки группы
 		if drag_blocks.has(b):
 			continue
-		var half: Vector3 = b.scale * 0.5
+		var half: Vector3 = SnapModes.world_half(b)
 		out.append({
 			"block": b,
 			"position": b.position,
 			"half": half,
 			"rotation": b.rotation,
+			# Тип формы нужен SnapModes: у клина/тора AABB включает пустое
+			# пространство и «верх» коробки не является реальной опорой.
+			"shape": str(b.get_meta("type", "Cube")),
 		})
 	return out
 
@@ -462,7 +469,7 @@ func _process(delta):
 		# не при «взведении»: случайный клик по стрелке без движения не
 		# создаёт лишний шаг истории.
 		if parent != null and parent.has_method("_push_undo"):
-			parent._push_undo("move")
+			_undo_step_open = bool(parent._push_undo("move"))
 
 	if is_dragging and dragging_arrow != null and drag_block != null:
 		var mouse_pos = viewport.get_mouse_position()
@@ -511,9 +518,12 @@ func _process(delta):
 				elif drag_axis.z != 0.0:
 					lead_target.z = snappedf(lead_target.z, step)
 			if SnapModes.edge_enabled:
-				var lead_half: Vector3 = drag_blocks[0].scale * 0.5
+				var lead_half: Vector3 = SnapModes.world_half(drag_blocks[0])
 				var lead_others: Array = _snap_neighbors(drag_blocks[0])
-				var tol: float = SnapModes.tolerance
+				# Допуск не меньше половины шага сетки: иначе после
+				# привязки центра к сетке грань могла оказаться дальше
+				# допуска, и блок не вставал впритык к соседу.
+				var tol: float = maxf(SnapModes.tolerance, step * 0.5 + 0.001)
 				if drag_axis.x != 0.0:
 					lead_target.x = SnapModes.snap_edge(
 						lead_target, lead_half, 0, lead_others, tol)
@@ -530,7 +540,8 @@ func _process(delta):
 				# ВНУТРИ соседа. Здесь поднимаем его на верхнюю грань —
 				# блок касается поверхности, а не тонет в ней.
 				lead_target.y = SnapModes.avoid_inside(
-					lead_target, lead_half, lead_others)
+					lead_target, lead_half, lead_others,
+					str(drag_blocks[0].get_meta("type", "Cube")))
 
 			# 2) Общее смещение, РАВНОЕ ДЛЯ ВСЕХ блоков модели
 			var applied_delta: Vector3 = lead_target - lead_start
@@ -588,7 +599,8 @@ func _process(delta):
 		# КОНЕЦ ШАГА ИСТОРИИ: фиксируем «после».
 		# Без этого шаг оставался открытым, и Ctrl+Z возвращал состояние,
 		# предшествующее предыдущему действию.
-		if parent != null and parent.has_method("_commit_undo"):
+		if _undo_step_open and parent != null and parent.has_method("_commit_undo"):
+			_undo_step_open = false
 			parent._commit_undo()
 		# СТРЕЛКИ — НА НОВОЕ МЕСТО БЛОКА.
 		#
@@ -785,7 +797,8 @@ func _input(event):
 				drag_block = null
 				drag_blocks.clear()
 				drag_initial_positions.clear()
-				if parent != null and parent.has_method("_commit_undo"):
+				if _undo_step_open and parent != null and parent.has_method("_commit_undo"):
+					_undo_step_open = false
 					parent._commit_undo()
 				_refresh_arrows_after_drag()
 			# Снимаем «взведённый» захват: клик был, но драг не начался —
@@ -805,6 +818,10 @@ func _refresh_arrows_after_drag() -> void:
 	# «Взведённый» захват тоже снимаем, иначе следующий клик считался бы
 	# продолжением прежнего драга.
 	drag_armed = false
+	if not move_arrows.is_empty() and arrows_anchor_block != null \
+			and is_instance_valid(arrows_anchor_block):
+		_update_all_arrows_position(arrows_anchor_block)
+		return
 	if parent.has_method("_refresh_tool_handles"):
 		var sel := ""
 		if parent.has_method("get_selected_id"):

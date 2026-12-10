@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   width="16"
+   height="16"
+   viewBox="0 0 16 16"
+   version="1.1"
+   id="svgWeld"
+   sodipodi:docname="weld.svg"
+   inkscape:version="1.4.4 (dcaf3e7d9e, 2026-05-05)"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview
+     id="namedview5"
+     pagecolor="#ffffff"
+     bordercolor="#000000"
+     borderopacity="0.25"
+     inkscape:showpageshadow="2"
+     inkscape:pageopacity="0.0"
+     inkscape:pagecheckerboard="0"
+     inkscape:deskcolor="#d1d1d1"
+     inkscape:zoom="13.765625"
+     inkscape:cx="-7.9909194"
+     inkscape:cy="9.4074915"
+     inkscape:window-width="1920"
+     inkscape:window-height="1131"
+     inkscape:window-x="0"
+     inkscape:window-y="0"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="svgWeld" />
+  <defs
+     id="defs4">
+    <linearGradient
+       id="linkBack"
+       x1="4.331965"
+       y1="5.0525568"
+       x2="4.331965"
+       y2="13.968834"
+       gradientTransform="matrix(1.1888369,0,0,0.84115826,-8.3450624,1.8063305)"
+       gradientUnits="userSpaceOnUse">
+      <stop
+         offset="0"
+         stop-color="#9fb4c9"
+         id="stop1" />
+      <stop
+         offset="1"
+         stop-color="#5d7894"
+         id="stop2" />
+    </linearGradient>
+    <linearGradient
+       id="linkFront"
+       x1="0.21028956"
+       y1="5.0525568"
+       x2="0.21028956"
+       y2="13.968834"
+       gradientTransform="matrix(1.1888369,0,0,0.84115826,-8.0181612,4.4941852)"
+       gradientUnits="userSpaceOnUse">
+      <stop
+         offset="0"
+         stop-color="#e8f2ff"
+         id="stop3" />
+      <stop
+         offset="1"
+         stop-color="#7c98b4"
+         id="stop4" />
+    </linearGradient>
+  </defs>
+  <!-- Два звена цепи: заднее и переднее, соединённые под углом. -->
+  <rect
+     x="-2.3450625"
+     y="6.9063306"
+     width="8.8999996"
+     height="5.8000002"
+     rx="2.9000001"
+     fill="none"
+     stroke="url(#linkBack)"
+     stroke-width="1.7"
+     id="rect4"
+     style="stroke:url(#linkBack)"
+     transform="rotate(-45)" />
+  <rect
+     x="-6.9181614"
+     y="9.5941858"
+     width="8.8999996"
+     height="5.8000002"
+     rx="2.9000001"
+     fill="none"
+     stroke="url(#linkFront)"
+     stroke-width="1.7"
+     id="rect5"
+     style="stroke:url(#linkFront)"
+     transform="rotate(-45)" />
+</svg>

@@ -34,12 +34,16 @@ var _prev_pos := Vector3.ZERO
 var _speed01 := 0.0
 var _vertical := 0.0
 var _last_y := 0.0
+# Облик из аккаунта (skin/shirt/face). Пусто — игрок будет залит цветом по
+# peer_id, как раньше, когда обликов ещё не передавали.
+var appearance: Dictionary = {}
 
 # Сохраняем параметры; применяются в _ready (нода ещё не в дереве).
-func setup(peer_id: int, nickname: String, spawn_pos: Vector3):
+func setup(peer_id: int, nickname: String, spawn_pos: Vector3, looks: Dictionary = {}):
 	_peer_id = peer_id
 	_nick = nickname
 	_spawn_pos = spawn_pos
+	appearance = looks.duplicate(true) if looks is Dictionary else {}
 	name = "RemotePlayer_" + str(peer_id)
 
 func _ready():
@@ -81,6 +85,22 @@ func _build_rig():
 		_build_fallback_box()
 		return
 	set_body_color(body_color)
+	# Облик из аккаунта (если хост его передал) важнее «цвета по пиру»:
+	# set_body_color заливает все части одним цветом, а apply_appearance
+	# ставит правильные цвета кожи/рубашки и лицо. Override-материалы
+	# выигрывают у материала меша, поэтому порядок именно такой.
+	apply_appearance(appearance)
+
+
+# Облик удалённого игрока: те же ключи, что у локального Player.
+func apply_appearance(data: Dictionary) -> void:
+	if rig == null or not is_instance_valid(rig) or data.is_empty():
+		return
+	rig.apply_appearance(
+		str(data.get("skin", "")),
+		str(data.get("shirt", "")),
+		str(data.get("face", "")),
+		data.get("accessories", {}))
 
 
 # Минимальный набор частей, если Player.mbproj недоступен.
@@ -169,6 +189,10 @@ const H_SMOOTH := 10.0
 const V_SMOOTH := 14.0
 # Верхний предел доли сближения за кадр — защита от рывков на редком FPS
 const MAX_SMOOTH_STEP := 0.35
+# Сглаживание вертикальной скорости для анимации. Без него руки дёргались
+# с частотой сетевых пакетов: позиция приходит 20–25 раз в секунду, между
+# пакетами dy = 0, а в момент пакета — скачок.
+const ANIM_V_SMOOTH := 12.0
 
 # Состояние, приходящее по сети (без интерполяции — это дискретные флаги):
 var _on_ground := true
@@ -179,6 +203,9 @@ var _sitting := false
 var _look_pitch := 0.0
 # Предыдущая СЕТЕВАЯ позиция — для честного расчёта скорости ходьбы.
 var _prev_net_pos := Vector3.ZERO
+# Амплитуда анимации, присланная владельцем (0..1). -1 = не передавалась,
+# тогда работает старый расчёт по перемещению цели.
+var _net_speed01 := -1.0
 
 func set_target(new_pos: Vector3, rot_y: float, on_ground: bool = true):
 	_target_pos = new_pos
@@ -190,12 +217,13 @@ func set_target(new_pos: Vector3, rot_y: float, on_ground: bool = true):
 # Отдельный метод, чтобы старый вызов set_target(3 аргумента) продолжал
 # работать — он используется в нескольких местах.
 func set_full_state(new_pos: Vector3, rot_y: float, on_ground: bool,
-		sitting: bool, look_pitch: float) -> void:
+		sitting: bool, look_pitch: float, speed01: float = -1.0) -> void:
 	_target_pos = new_pos
 	_target_rot_y = rot_y
 	_on_ground = on_ground
 	_sitting = sitting
 	_look_pitch = look_pitch
+	_net_speed01 = speed01
 
 
 func _physics_process(delta):
@@ -223,29 +251,50 @@ func _physics_process(delta):
 	if rig == null:
 		return
 
-	# СКОРОСТЬ ДЛЯ АНИМАЦИИ — по СЕТЕВОЙ позиции, а не по сглаженной.
+	# СКОРОСТЬ ДЛЯ АНИМАЦИИ.
 	#
-	# Раньше считали по интерполированной позиции: она подходит к цели
-	# рывками, скорость скачет, и покачивание туловища при ходьбе не
-	# читалось. Берём перемещение самой цели — оно приходит ровно по сети
-	# и соответствует реальному движению игрока.
-	var net_moved := (_target_pos - _prev_net_pos).length()
-	_prev_net_pos = _target_pos
-	var inst_speed := net_moved / maxf(delta, 0.0001)
-	var target01 := clampf(inst_speed / WALK_FULL_SPEED, 0.0, 1.0)
+	# Владелец присылает готовую амплитуду (0..1) в каждом пакете состояния.
+	# Это надёжнее расчёта по разнице позиций: при 20-25 Гц и интерполяции
+	# старый расчёт давал почти нулевую скорость, и руки/ноги не двигались.
+	var target01 := 0.0
+	if _net_speed01 >= 0.0:
+		target01 = clampf(_net_speed01, 0.0, 1.0)
+	else:
+		# Совместимость со старым клиентом без поля speed.
+		var net_moved := (_target_pos - _prev_net_pos).length()
+		_prev_net_pos = _target_pos
+		var inst_speed := net_moved / maxf(delta, 0.0001)
+		target01 = clampf(inst_speed / WALK_FULL_SPEED, 0.0, 1.0)
 	_speed01 = move_toward(_speed01, target01, delta * SPEED_SMOOTH)
 
 	# ПОЛЁТ ОПРЕДЕЛЯЕМ ПО СЕТЕВОМУ ФЛАГУ, А НЕ ПО СКОРОСТИ.
+	#
+	# Приземление — МГНОВЕННО. Раньше _grounded_time росло до 1.0 со
+	# скоростью 1/с, а порог был 0.5: после касания земли чужая модель
+	# ещё полсекунды оставалась в позе падения. Со стороны это выглядело
+	# так, будто анимация падения заканчивается слишком поздно.
+	#
+	# Взлёт по-прежнему с задержкой: если on_ground на один пакет стал
+	# false (край ступеньки, дрожание сети), поза не должна дёргаться.
 	if _on_ground:
-		_grounded_time = minf(_grounded_time + delta, 1.0)
+		_grounded_time = 1.0
 	else:
 		_grounded_time = maxf(_grounded_time - delta * 8.0, 0.0)
 	var grounded := _grounded_time > 0.5
 
 	# Вертикальная скорость — только для ВЫБОРА ПОЗЫ (вверх или вниз).
-	var dy := _target_pos.y - _last_y
-	_last_y = _target_pos.y
-	_vertical = dy / maxf(delta, 0.0001)
+	#
+	# Считаем по УЖЕ ИНТЕРПОЛИРОВАННОЙ позиции, а не по _target_pos.
+	# Цель меняется рывками раз в пакет (20–25 Гц): между пакетами dy = 0,
+	# в момент пакета — большой скачок. Из-за этого угол рук в позе полёта
+	# перескакивал с частотой сети — со стороны казалось, что руки трясутся.
+	# Позиция после сглаживания меняется каждый кадр плавно, поэтому и
+	# вертикальная скорость получается плавной. Дополнительно усредняем её.
+	var dy := position.y - _last_y
+	_last_y = position.y
+	var inst_vertical := dy / maxf(delta, 0.0001)
+	_vertical = lerpf(_vertical, inst_vertical,
+			1.0 - exp(-ANIM_V_SMOOTH * delta))
 
 	# СИДЕНИЕ ПЕРЕДАЁТСЯ В РИГ.
 	#
@@ -256,4 +305,15 @@ func _physics_process(delta):
 
 	# look_pitch — наклон головы. Передаём взгляд, иначе голова чужого
 	# игрока всегда смотрит прямо, хотя владелец повернул её вверх/вниз.
+	# LOD: remote players farther than 110 m skip the animation and body draw.
+	# Position still interpolates every frame, so they pop back in correctly.
+	var cam := get_viewport().get_camera_3d()
+	if cam != null:
+		var far := cam.global_position.distance_squared_to(global_position) > 110.0 * 110.0
+		rig.visible = not far
+		if nick_label != null:
+			nick_label.visible = not far
+		if far:
+			return
+
 	rig.animate(delta, _speed01, grounded, _vertical, _look_pitch)

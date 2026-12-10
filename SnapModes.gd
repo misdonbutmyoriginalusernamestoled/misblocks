@@ -37,7 +37,7 @@ const SECTION := "snap"
 # быстро. Привязка к краям/склонам/длинам включается ЯВНО через
 # snap_to_objects_enabled (см. Settings) и по умолчанию не мешает.
 static var slope_enabled := false
-static var edge_enabled := false
+static var edge_enabled := true
 static var length_enabled := false
 
 # ГЛАВНЫЙ ПЕРЕКЛЮЧАТЕЛЬ «прилипание к объектам».
@@ -46,12 +46,12 @@ static var length_enabled := false
 # true  — дополнительно включаются режимы, отмеченные выше.
 # Проверяется в MoveTool/ResizeTool перед обращением к snap_edge и пр.,
 # поэтому при false тяжёлый обход соседей НЕ ВЫПОЛНЯЕТСЯ вовсе.
-static var snap_to_objects_enabled := false
+static var snap_to_objects_enabled := true
 
 # Допуск привязки в метрах: на каком расстоянии блок считается «соседним».
 # 0.12 м — примерно 12 см: на глаз стык выглядит прилипшим, но блок не
 # цепляется к далёким объектам.
-static var tolerance := 0.12
+static var tolerance := 0.25
 
 # Допуск по углу для наклонов (градусы): насколько угол грани должен
 # совпасть с углом блока, чтобы наклон считался подходящим.
@@ -90,11 +90,14 @@ static func _ensure_loaded() -> void:
 	# флаг остаётся false — и режимы не включаются сами.
 	#
 	# Это же убирает лаги: при false MoveTool/ResizeTool не обходят соседей.
+	# v2: привязка к краям теперь включена по умолчанию. Старые файлы
+	# хранят snap_to_objects_enabled=false (режим когда-то гасили из-за
+	# лагов), поэтому читаем НОВЫЙ ключ, а старый остаётся совместимым.
 	snap_to_objects_enabled = bool(cfg.get_value(
-			SECTION, "snap_to_objects_enabled", snap_to_objects_enabled))
-	slope_enabled = bool(cfg.get_value(SECTION, "slope_enabled", slope_enabled))
-	edge_enabled = bool(cfg.get_value(SECTION, "edge_enabled", edge_enabled))
-	length_enabled = bool(cfg.get_value(SECTION, "length_enabled", length_enabled))
+			SECTION, "snap_to_objects_v2", true))
+	slope_enabled = bool(cfg.get_value(SECTION, "slope_enabled_v2", false))
+	edge_enabled = bool(cfg.get_value(SECTION, "edge_enabled_v2", true))
+	length_enabled = bool(cfg.get_value(SECTION, "length_enabled_v2", false))
 	# Если прилипание к объектам выключено — гасим и режимы, даже если в
 	# конфиге они записаны как включённые.
 	if not snap_to_objects_enabled:
@@ -117,6 +120,7 @@ static func set_mode(mode: String, enabled: bool) -> void:
 	var cfg := ConfigFile.new()
 	cfg.load(CONFIG_PATH)
 	cfg.set_value(SECTION, mode + "_enabled", enabled)
+	cfg.set_value(SECTION, mode + "_enabled_v2", enabled)
 	cfg.save(CONFIG_PATH)
 
 
@@ -148,8 +152,10 @@ static func set_snap_to_objects(enabled: bool) -> void:
 	var cfg := ConfigFile.new()
 	cfg.load(CONFIG_PATH)
 	cfg.set_value(SECTION, "snap_to_objects_enabled", enabled)
+	cfg.set_value(SECTION, "snap_to_objects_v2", enabled)
 	cfg.set_value(SECTION, "slope_enabled", enabled)
 	cfg.set_value(SECTION, "edge_enabled", enabled)
+	cfg.set_value(SECTION, "edge_enabled_v2", enabled)
 	cfg.set_value(SECTION, "length_enabled", enabled)
 	cfg.save(CONFIG_PATH)
 
@@ -160,6 +166,50 @@ static func is_snap_to_objects() -> bool:
 
 
 # ==================== ПРИВЯЗКА ПО КРАЯМ ====================
+
+# Заполняет ли форма свой AABB целиком (то есть «коробка» ли это).
+#
+# Для Cube/SpawnBlock/SeatBlock AABB совпадает с реальной геометрией, и
+# привязка по верхней/нижней грани корректна. У клина (Wedge), тора,
+# сферы и цилиндра AABB включает ПУСТОЕ пространство: «верх» коробки
+# клина существует только на задней кромке, а спереди под наклонной
+# плоскостью места полно. Из-за этого блок, который двигали в проём рядом
+# с клином, «подпрыгивал» на невидимый верх AABB — выглядело как
+# привязка к несуществующей щели.
+static func _shape_is_box(shape: String) -> bool:
+	return shape == "" or shape == "Cube" or shape == "SpawnBlock" \
+			or shape == "SeatBlock" or shape == "Block"
+
+
+# Полу-размеры блока ПО МИРОВЫМ ОСЯМ с учётом поворота.
+#
+# Раньше привязка использовала `scale * 0.5`, то есть локальные размеры.
+# У повёрнутого клина это давало совсем другие числа: клин в проекте
+# повёрнут на 90° вокруг Y, его локальные полуоси (0.5, 0.07, 0.05), а
+# мировые — (0.05, 0.07, 0.5). Привязка по X опиралась на 0.5 вместо
+# 0.05 и «приклеить» тонкий край к боку соседа было невозможно —
+# блок останавливался почти в полуметре от цели.
+#
+# `global_transform.basis.abs()` даёт масштаб с учётом поворота и
+# родительских трансформов, `mesh AABB` — реальные полу-габариты формы.
+static func world_half(block: Node3D) -> Vector3:
+	if block == null or not is_instance_valid(block):
+		return Vector3.ZERO
+	var size := Vector3.ONE
+	if block is MeshInstance3D:
+		var mi := block as MeshInstance3D
+		var aabb: AABB = mi.get_aabb()
+		if aabb.size.length_squared() > 0.0:
+			size = aabb.size
+	var h: Vector3 = size * 0.5
+	var b: Basis = block.global_transform.basis
+	# Мировой AABB повёрнутой коробки: сумма модулей вкладов каждой
+	# локальной полуоси. b.x/y/z — локальные оси в мировых координатах.
+	return Vector3(
+			absf(b.x.x) * h.x + absf(b.y.x) * h.y + absf(b.z.x) * h.z,
+			absf(b.x.y) * h.x + absf(b.y.y) * h.y + absf(b.z.y) * h.z,
+			absf(b.x.z) * h.x + absf(b.y.z) * h.y + absf(b.z.z) * h.z)
+
 
 # ВЫТАЛКИВАНИЕ БЛОКА НАВЕРХ, ЧТОБЫ ОН НЕ ОКАЗАЛСЯ ВНУТРИ СОСЕДА.
 #
@@ -174,17 +224,24 @@ static func is_snap_to_objects() -> bool:
 #
 # candidate — позиция центра двигаемого блока (после привязки по X/Z).
 # half      — половина размера двигаемого блока.
-# others    — массив {block, position, half} соседей.
+# others    — массив {block, position, half, shape} соседей.
+# moving_shape — тип двигаемой формы. Если это не коробка (клин и т.п.),
+#               AABB тоже обманчив, и «выталкивание» не выполняем.
 #
 # Возвращает скорректированную координату Y.
 static func avoid_inside(candidate: Vector3, half: Vector3,
-		others: Array) -> float:
+		others: Array, moving_shape: String = "Cube") -> float:
+	if not _shape_is_box(moving_shape):
+		return candidate.y
 	var y: float = candidate.y
 	var my_top: float = y + half.y
 	for entry in others:
 		if typeof(entry) != TYPE_DICTIONARY:
 			continue
 		var d := entry as Dictionary
+		# НЕ-коробки пропускаем: их AABB не соответствует геометрии.
+		if not _shape_is_box(str(d.get("shape", "Cube"))):
+			continue
 		var pos: Vector3 = d.get("position", Vector3.ZERO)
 		var ohalf: Vector3 = d.get("half", Vector3.ZERO)
 		# Пересечение по X и Z с небольшим допуском. Если блоки стоят
@@ -217,6 +274,22 @@ static func avoid_inside(candidate: Vector3, half: Vector3,
 # Логика: у соседа две грани (min и max). Двигаемый блок может прилипнуть
 # своей гранью к любой из них: своя min к чужой max и наоборот. Выбираем
 # ближайшее совпадение, если оно в пределах допуска.
+#
+# ВАЖНО: сосед проверяется только если блоки РЯДОМ по двум другим осям.
+# Без этого блок «прилипал» к случайному объекту на другом конце карты,
+# у которого просто совпала одна координата — выглядело как странная
+# привязка на ровном месте.
+static func _near_on_other_axes(candidate: Vector3, half: Vector3,
+		pos: Vector3, ohalf: Vector3, axis: int, tol: float) -> bool:
+	for a in [0, 1, 2]:
+		if a == axis:
+			continue
+		var reach: float = half[a] + ohalf[a] + tol
+		if absf(candidate[a] - pos[a]) > reach:
+			return false
+	return true
+
+
 static func snap_edge(candidate: Vector3, half: Vector3, axis: int,
 		others: Array, tol: float) -> float:
 	# ВСЕ переменные с ЯВНЫМ типом: индексация Vector3 по [axis] и элементы
@@ -234,6 +307,8 @@ static func snap_edge(candidate: Vector3, half: Vector3, axis: int,
 		var ohalf: Vector3 = d.get("half", Vector3.ZERO)
 		var other_half: float = ohalf[axis]
 		var pos_axis: float = pos[axis]
+		if not _near_on_other_axes(candidate, half, pos, ohalf, axis, tol):
+			continue
 		# Проверяем обе грани каждого соседа
 		for edge in [pos_axis - other_half, pos_axis + other_half]:
 			var edge_f: float = edge
@@ -260,8 +335,14 @@ static func snap_vertical(candidate: Vector3, half: Vector3,
 		if typeof(entry) != TYPE_DICTIONARY:
 			continue
 		var d := entry as Dictionary
+		# У клина/тора/сферы верх AABB — не реальная поверхность.
+		if not _shape_is_box(str(d.get("shape", "Cube"))):
+			continue
 		var pos: Vector3 = d.get("position", Vector3.ZERO)
 		var ohalf: Vector3 = d.get("half", Vector3.ZERO)
+		# Ставим на соседа только если он под/над блоком, а не в стороне.
+		if not _near_on_other_axes(candidate, half, pos, ohalf, 1, tol):
+			continue
 		# Верх соседа
 		var top: float = pos.y + ohalf.y
 		var cand: float = top + my_half

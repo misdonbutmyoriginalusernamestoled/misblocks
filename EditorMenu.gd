@@ -5,39 +5,15 @@ extends RefCounted
 
 const PopupFade = preload("res://PopupFade.gd")
 
+# Анимация подсветки кнопок при наведении; меню и попапы показываются сразу.
 const RECENT_CFG := "user://recent_projects.cfg"
 
-const TOOLTIP_TRANSLATIONS := {
-	"Выбрать блок или модель": "Select a block or model",
-	"Выбор: клик по объекту, рамка — на пустом месте": "Select: click an object, drag on empty space for a frame",
-	"Перемещение: тяните стрелки": "Move: drag the arrows",
-	"Изменение размера: тяните ручки-сферы": "Resize: drag the sphere handles",
-	"Поворот: тяните кольца": "Rotate: drag the rings",
-	"Добавить куб": "Add a cube",
-	"Выбрать форму блока": "Choose a block shape",
-	"Группировать выделение в модель": "Group selection into a model",
-	"Разгруппировать модель": "Ungroup the model",
-	"Дополнительные настройки привязки": "Extra snap settings",
-	"Шаг сетки привязки": "Snap step",
-	"Шаг поворота в градусах": "Rotation step in degrees",
-	"Выбрать цвет блока": "Pick the block color",
-	"Материал поверхности блока": "Block surface material",
-	"Прозрачность блока (0 — непрозрачный, 1 — прозрачный)": "Block transparency (0 — opaque, 1 — clear)",
-	"Имя объекта": "Object name",
-	"Родитель объекта": "Object parent",
-	"Переименовать (F2)": "Rename (F2)",
-	"Удалить": "Delete",
-	"Копировать": "Copy",
-	"Вставить": "Paste",
-	"Вырезать": "Cut",
-	"Дублировать": "Duplicate",
-	"Скрыть/показать дерево": "Show/hide the tree",
-}
-
 var builder: Node = null
-var _last_tooltip: WeakRef = null
 var _recent_projects: Array = []
 var _recent_menu: PopupMenu = null
+var _account_btn: MenuButton = null
+var _account_popup: PopupMenu = null
+var _account_studio_menu: PopupMenu = null
 
 func _init(p_builder: Node = null) -> void:
 	builder = p_builder
@@ -67,45 +43,6 @@ func apply_tooltip_theme() -> void:
 	theme.set_color("font_color", "TooltipLabel", Color(1, 1, 1, 1))
 	theme.set_font_size("font_size", "TooltipLabel", 11)
 	print("💬 Tooltip theme applied (square, opaque)")
-
-func translate_tooltips(root_node: Node) -> void:
-	if root_node == null:
-		return
-	var translated := 0
-	var stack: Array = [root_node]
-	while not stack.is_empty():
-		var n: Node = stack.pop_back()
-		if n is Control:
-			var tt := str((n as Control).tooltip_text)
-			if tt != "" and TOOLTIP_TRANSLATIONS.has(tt):
-				(n as Control).tooltip_text = str(TOOLTIP_TRANSLATIONS[tt])
-				translated += 1
-		for ch in n.get_children():
-			stack.append(ch)
-	if translated > 0:
-		print("💬 Tooltips translated to English: ", translated)
-
-func fade_active_tooltip() -> void:
-	if builder == null:
-		return
-	var vp := builder.get_viewport()
-	if vp == null:
-		return
-	var tip = vp.gui_get_tooltip_owner() if vp.has_method("gui_get_tooltip_owner") else null
-	if tip == null:
-		return
-	var win := builder.get_window()
-	if win == null:
-		return
-	if _last_tooltip != null and _last_tooltip.get_ref() == win:
-		return
-	_last_tooltip = weakref(win)
-	for child in win.get_children():
-		if child is PopupPanel and (child as PopupPanel).visible:
-			PopupFade.fade_tooltip(child)
-			break
-
-# ==================== ВСПОМОГАТЕЛЬНЫЕ МЕТОДЫ ====================
 
 func load_icon(file_name: String) -> Texture2D:
 	var path = "res://icons/" + file_name + ".svg"
@@ -155,9 +92,6 @@ func create_tool_button(text: String, icon_name: String, toggle: bool = false) -
 	PopupFade.install_button_hover_anim(btn)
 	return btn
 
-func fade_popup_later(popup: PopupMenu) -> void:
-	PopupFade.popup_menu_fade.call_deferred(popup)
-
 func make_menu_button(label: String) -> MenuButton:
 	var btn := MenuButton.new()
 	btn.text = label
@@ -173,8 +107,6 @@ func make_menu_button(label: String) -> MenuButton:
 	btn.add_theme_color_override("font_hover_color", Stylesheet.BUTTON_TEXT_HOVER)
 	btn.add_theme_color_override("font_pressed_color", Stylesheet.BUTTON_TEXT_HOVER)
 	btn.add_theme_font_size_override("font_size", 12)
-	var popup := btn.get_popup()
-	popup.about_to_popup.connect(fade_popup_later.bind(popup))
 	return btn
 
 func style_popup_menu(popup: PopupMenu) -> void:
@@ -207,8 +139,7 @@ func create_menus() -> void:
 	
 	var file_popup = file_btn.get_popup()
 	style_popup_menu(file_popup)
-	# Плавное появление (та же анимация, что у контекстных меню Explorer)
-	file_popup.about_to_popup.connect(fade_popup_later.bind(file_popup))
+	# Плавное появление уже подключено в make_menu_button().
 	add_menu_item(file_popup, "add", "New Project", 0, KEY_N | KEY_MASK_CTRL)
 	add_menu_item(file_popup, "open", "Open Project...", 1, KEY_O | KEY_MASK_CTRL)
 	file_popup.add_separator()
@@ -224,15 +155,33 @@ func create_menus() -> void:
 	file_popup.add_submenu_item("Recent Projects", "Recent")
 	file_popup.about_to_popup.connect(rebuild_recent_menu)
 	file_popup.add_separator()
-	# Ручная регистрация расширения (появляется в «Открыть с помощью…»)
-	add_menu_item(file_popup, "open", "Register .mbproj in Windows", 7)
-	file_popup.add_separator()
 	file_popup.add_item("Exit", 6)
+
+	# ---- Account menu: аккаунт, Team Create и меню Studio ----
+	_account_btn = make_menu_button("Not signed in ▾")
+	_account_btn.name = "AccountButton"
+	_account_btn.tooltip_text = "Account, Team Create and Studio menu"
+	_account_popup = _account_btn.get_popup()
+	style_popup_menu(_account_popup)
+	add_menu_item(_account_popup, "remove", "Log Out", 0)
+	add_menu_item(_account_popup, "save", "Team Create...", 1)
+	_account_studio_menu = PopupMenu.new()
+	_account_studio_menu.name = "StudioMenu"
+	style_popup_menu(_account_studio_menu)
+	add_menu_item(_account_studio_menu, "folder", "Studio Window...", 0)
+	_account_studio_menu.add_separator()
+	add_menu_item(_account_studio_menu, "save", "Publish Current Project...", 1)
+	add_menu_item(_account_studio_menu, "open", "New Game...", 2)
+	_account_studio_menu.add_separator()
+	_account_studio_menu.add_item("Open misblocks.ru", 3)
+	_account_studio_menu.id_pressed.connect(builder._on_studio_menu_pressed)
+	_account_popup.add_child(_account_studio_menu)
+	_account_popup.add_submenu_item("Menu", "StudioMenu")
+	_account_popup.id_pressed.connect(_on_account_popup_id)
 	
 	var edit_btn = make_menu_button("Edit")
 	var edit_popup = edit_btn.get_popup()
 	style_popup_menu(edit_popup)
-	edit_popup.about_to_popup.connect(fade_popup_later.bind(edit_popup))
 	add_menu_item(edit_popup, "undo", "Undo", 0, KEY_Z | KEY_MASK_CTRL)
 	add_menu_item(edit_popup, "redo", "Redo", 1, KEY_Y | KEY_MASK_CTRL)
 	edit_popup.add_separator()
@@ -242,7 +191,6 @@ func create_menus() -> void:
 	
 	var test_popup = test_btn.get_popup()
 	style_popup_menu(test_popup)
-	test_popup.about_to_popup.connect(fade_popup_later.bind(test_popup))
 	add_menu_item(test_popup, "play", "Play Game", 0, KEY_F5)
 	test_popup.add_item("Output", 1)
 	
@@ -261,7 +209,7 @@ func create_menus() -> void:
 	
 	var rotate_btn = create_tool_button("Rotate", "rotate", true)
 	rotate_btn.pressed.connect(builder._on_rotate_toggle)
-	
+
 	# Split-кнопка "Add ▾" в группе INSERT: основная часть добавляет куб,
 	# стрелочка открывает меню выбора формы.
 	var add_box = HBoxContainer.new()
@@ -288,6 +236,10 @@ func create_menus() -> void:
 	layout.top_bar_container.add_child(file_btn)
 	layout.top_bar_container.add_child(edit_btn)
 	layout.top_bar_container.add_child(test_btn)
+	var account_spacer := Control.new()
+	account_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	layout.top_bar_container.add_child(account_spacer)
+	layout.top_bar_container.add_child(_account_btn)
 	
 	# ===== ТУЛБАР ИНСТРУМЕНТОВ (вторая строка) =====
 	var group_font_size = 10
@@ -499,6 +451,22 @@ func create_menus() -> void:
 	ungroup_btn.pressed.connect(builder._on_ungroup_pressed)
 	other_row.add_child(ungroup_btn)
 
+	# Curve Maker: копия выделенного блока/модели, повёрнутая на заданный
+	# угол вокруг боковой грани. Один Build = одна копия; новая копия
+	# становится выделенной, поэтому следующее нажатие продолжает дугу.
+	var curve_btn = create_tool_button("Curve", "rotate", false)
+	curve_btn.tooltip_text = "Curve Maker: build a rotated copy of the selected block/model"
+	curve_btn.pressed.connect(builder._open_curve_maker)
+	other_row.add_child(curve_btn)
+
+	# GapFill: закрывает проём между двумя выделенными блоками треугольником.
+	# Функция скрыта (код оставлен на будущее), чтобы не мешать Curve.
+	var gap_btn = create_tool_button("GapFill", "add", false)
+	gap_btn.tooltip_text = "GapFill: select exactly two blocks to close the gap between them"
+	gap_btn.pressed.connect(builder._gap_fill_selected)
+	gap_btn.visible = false
+	other_row.add_child(gap_btn)
+
 	# Add Element: меню форм + Script / Model / Group
 	var add_elem_btn = MenuButton.new()
 	add_elem_btn.text = "Add Element"
@@ -524,15 +492,47 @@ func create_menus() -> void:
 	ae_popup.add_icon_item(load_icon("sound"), "Sound", builder.AE_SOUND)
 	ae_popup.add_icon_item(load_icon("textlabel"), "TextLabel", builder.AE_TEXT)
 	ae_popup.add_icon_item(load_icon("clickdetector"), "ClickDetector", builder.AE_CLICK)
+	ae_popup.add_icon_item(load_icon("clickdetector"), "TouchDetector", builder.AE_TOUCH)
+	ae_popup.add_icon_item(load_icon("decal"), "Decal", builder.AE_DECAL)
+	ae_popup.add_icon_item(load_icon("physicsmove"), "PhysicsMove", builder.AE_PHYSICSMOVE)
+	ae_popup.add_icon_item(load_icon("weld"), "Weld", builder.AE_WELD)
+	ae_popup.add_icon_item(load_icon("value"), "Value", builder.AE_VALUE)
 	ae_popup.id_pressed.connect(builder._on_add_element_selected)
 	other_row.add_child(add_elem_btn)
 
 	other_group.add_child(other_row)
 
+	var sculpt_group = VBoxContainer.new()
+	sculpt_group.alignment = BoxContainer.ALIGNMENT_CENTER
+	var sculpt_label = Label.new()
+	sculpt_label.text = "Sculpting"
+	sculpt_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	sculpt_label.add_theme_font_size_override("font_size", group_font_size)
+	sculpt_label.add_theme_color_override("font_color", group_color)
+	sculpt_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	sculpt_group.add_child(sculpt_label)
+	var sculpt_row = HBoxContainer.new()
+	sculpt_row.add_theme_constant_override("separation", 2)
+	sculpt_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	var union_btn = create_tool_button("Union", "union", false)
+	union_btn.pressed.connect(builder._sculpt_union)
+	sculpt_row.add_child(union_btn)
+	var negate_btn = create_tool_button("Negate", "negate", false)
+	negate_btn.pressed.connect(builder._sculpt_negate)
+	sculpt_row.add_child(negate_btn)
+	var separate_btn = create_tool_button("Separate", "separate", false)
+	separate_btn.pressed.connect(builder._sculpt_separate)
+	sculpt_row.add_child(separate_btn)
+	sculpt_group.add_child(sculpt_row)
+
 	# Разделитель перед Other Tools
 	var sep_other = VSeparator.new()
 	sep_other.custom_minimum_size = Vector2(2, 76)
 	sep_other.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+
+	var sep_sculpt = VSeparator.new()
+	sep_sculpt.custom_minimum_size = Vector2(2, 76)
+	sep_sculpt.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 
 	layout.tool_bar_container.add_child(edit_group)
 	layout.tool_bar_container.add_child(sep_tools)
@@ -542,6 +542,33 @@ func create_menus() -> void:
 	layout.tool_bar_container.add_child(insert_group)
 	layout.tool_bar_container.add_child(sep_other)
 	layout.tool_bar_container.add_child(other_group)
+	layout.tool_bar_container.add_child(sep_sculpt)
+	layout.tool_bar_container.add_child(sculpt_group)
+
+	# ===== ГРУППА VIEW (AssetBox и другие окна просмотра) =====
+	var sep_view = VSeparator.new()
+	sep_view.custom_minimum_size = Vector2(2, 76)
+	sep_view.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+
+	var view_group = VBoxContainer.new()
+	view_group.alignment = BoxContainer.ALIGNMENT_CENTER
+	var view_label = Label.new()
+	view_label.text = "View"
+	view_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	view_label.add_theme_font_size_override("font_size", group_font_size)
+	view_label.add_theme_color_override("font_color", group_color)
+	view_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	view_group.add_child(view_label)
+	var view_row = HBoxContainer.new()
+	view_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	view_row.add_theme_constant_override("separation", 2)
+	var asset_box_btn = create_tool_button("AssetBox", "assetbox", false)
+	asset_box_btn.pressed.connect(builder._open_asset_box)
+	view_row.add_child(asset_box_btn)
+	view_group.add_child(view_row)
+
+	layout.tool_bar_container.add_child(sep_view)
+	layout.tool_bar_container.add_child(view_group)
 	
 	builder.set_meta("file_btn", file_btn)
 	builder.set_meta("edit_btn", edit_btn)
@@ -558,6 +585,26 @@ func create_menus() -> void:
 	builder.set_meta("rot_snap_value", builder.rot_snap_value)
 	builder.set_meta("wm_check", wm_check)
 
+
+
+func _on_account_popup_id(id: int) -> void:
+	if builder == null:
+		return
+	match id:
+		0:
+			if builder.studio_ui != null and builder.studio_ui.has_method("_logout"):
+				builder.studio_ui._logout()
+		1:
+			builder._on_team_menu_pressed(0)
+
+func update_account_button(logged: bool, username: String) -> void:
+	if _account_btn == null or _account_popup == null:
+		return
+	var label := username.strip_edges() if logged else ""
+	if label.is_empty():
+		label = "Account" if logged else "Sign in"
+	_account_btn.text = label + " ▾"
+	_account_popup.set_item_disabled(0, not logged)
 
 
 # ==================== НЕДАВНИЕ ПРОЕКТЫ ====================
@@ -594,8 +641,6 @@ func rebuild_recent_menu() -> void:
 	for i in _recent_projects.size():
 		var p := str(_recent_projects[i])
 		_recent_menu.add_icon_item(load_icon("open"), p.get_file(), i)
-		_recent_menu.set_item_tooltip(i, p)
-
 func on_recent_project_pressed(id: int) -> void:
 	if id < 0 or id >= _recent_projects.size():
 		return

@@ -25,11 +25,16 @@ signal message_received(sender_id: int, msg: String, data: Dictionary)
 
 var is_host := false
 var my_id := 0
+# true, пока сеть останавливается по нашей инициативе (Leave Server,
+# Disconnect, Quit). В этом случае «сервер отключился» — не новость:
+# игрок сам вышел, и показывать «Host left» не нужно.
+var intentional_stop := false
 var nick := "Player"
 
 # ---------------------------------------------------------------- host/join
 
 func host(port: int = NetProtocol.DEFAULT_PORT, max_players: int = NetProtocol.MAX_PLAYERS) -> Error:
+	intentional_stop = false
 	_teardown()
 	var peer := ENetMultiplayerPeer.new()
 	var err := peer.create_server(port, max_players)
@@ -45,9 +50,16 @@ func host(port: int = NetProtocol.DEFAULT_PORT, max_players: int = NetProtocol.M
 	return OK
 
 func join(ip: String, port: int = NetProtocol.DEFAULT_PORT) -> Error:
+	intentional_stop = false
 	_teardown()
+	var host := ip.strip_edges()
+	# ENet не понимает адрес в квадратных скобках IPv6 и IPv6-mapped вид.
+	if host.begins_with("[") and host.ends_with("]"):
+		host = host.substr(1, host.length() - 2)
+	if host.to_lower().begins_with("::ffff:"):
+		host = host.substr(7)
 	var peer := ENetMultiplayerPeer.new()
-	var err := peer.create_client(ip, port)
+	var err := peer.create_client(host, port)
 	if err != OK:
 		peer = null
 		return err
@@ -57,10 +69,11 @@ func join(ip: String, port: int = NetProtocol.DEFAULT_PORT) -> Error:
 	multiplayer.server_disconnected.connect(_on_server_disconnected)
 	is_host = false
 	my_id = 0
-	print("🔌 Connecting to ", ip, ":", port)
+	print("🔌 Connecting to ", host, ":", port)
 	return OK
 
 func stop():
+	intentional_stop = true
 	_teardown()
 
 func _teardown():
@@ -87,19 +100,44 @@ func _disconnect_all():
 
 # Отправить конкретному пиру (на хосте target=1 - сам хост).
 func send_to(target_id: int, msg: String, payload: Dictionary = {}, state: bool = false):
+	if not is_networked():
+		return
 	var json := NetProtocol.pack(msg, payload)
 	if state:
 		rpc_id(target_id, "_net_handle_state", json)
 	else:
 		rpc_id(target_id, "_net_handle_reliable", json)
 
+# Есть ли вообще сетевое соединение (хост или клиент). В офлайн-мире его нет,
+# и тогда чат работает «сам с собой»: иначе сообщения уходили бы в rpc без
+# адресата и молча пропадали.
+#
+# Важно: Godot всегда подставляет OfflineMultiplayerPeer, поэтому
+# has_multiplayer_peer() истинно даже без сети — проверяем тип пира.
+func is_networked() -> bool:
+	if multiplayer == null:
+		return false
+	var peer := multiplayer.multiplayer_peer
+	return peer != null and not (peer is OfflineMultiplayerPeer)
+
 # Разослать всем пирам, КРОМЕ себя (хост не получает собственные broadcast'ы).
 func broadcast(msg: String, payload: Dictionary = {}, state: bool = false):
+	if not is_networked():
+		return                       # офлайн: получателей нет, ошибок не печатаем
 	var json := NetProtocol.pack(msg, payload)
 	if state:
 		rpc("_net_handle_state", json)
 	else:
 		rpc("_net_handle_reliable", json)
+
+# Разослать всем И обработать локально теми же подписчиками message_received.
+#
+# Нужно чату и списку игроков: хост обязан видеть ровно то же, что рассылает
+# клиентам, но rpc() себя не вызывает. Локальная доставка идёт через тот же
+# сигнал (sender = свой id), поэтому обработчик не ветвится на «а как же хост».
+func broadcast_all(msg: String, payload: Dictionary = {}, state: bool = false):
+	broadcast(msg, payload, state)
+	message_received.emit(my_id, msg, payload.duplicate(true))
 
 # ---------------------------------------------------------------- приём
 

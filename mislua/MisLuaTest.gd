@@ -21,12 +21,16 @@ func _initialize():
 	_test_tables()
 	_test_methods()
 	_test_localfunc()
+	_test_closures()
+	_test_string_lib()
 	_test_pairs()
 	_test_wait()
 	_test_errors()
 	_test_infinite_loop()
 	_test_api()
 	_test_user_sample()
+	_test_keyword_fields()
+	_test_hierarchy()
 	print("=== Result: ", passed, " passed, ", failed, " failed ===")
 	quit(0 if failed == 0 else 1)
 
@@ -175,6 +179,62 @@ end
 f = fib(10)
 """)
 	_check("local function recursion", _g(r, "f"), 55.0)
+
+func _test_closures():
+	# Вложенная функция видит локали внешней и МОЖЕТ их менять (upvalue
+	# по ссылке, а не копия на момент создания).
+	var r = _run("""
+local counter = 0
+local function bump(step)
+	counter = counter + step
+	return counter
+end
+a = bump(2)
+b = bump(3)
+local prefix = "x"
+local function label()
+	return prefix .. tostring(counter)
+end
+prefix = "y"
+c = label()
+""")
+	_check("closure upvalue read", _g(r, "a"), 2.0)
+	_check("closure upvalue write", _g(r, "b"), 5.0)
+	_check("closure shared upvalue", _g(r, "c"), "y5")
+
+	# Двухуровневое замыкание (upvalue через промежуточную функцию).
+	r = _run("""
+local base = 10
+local function make(offset)
+	local function add(v)
+		return base + offset + v
+	end
+	return add
+end
+f = make(5)
+res = f(1)
+""")
+	_check("closure two levels", _g(r, "res"), 16.0)
+
+func _test_string_lib():
+	var r = _run("""
+has = string.find("DoorLeftOpen", "Open")
+no = string.find("DoorLeft", "Open")
+up = string.upper("abc")
+lo = string.lower("ABC")
+sub = string.sub("mislua", 1, 3)
+ln = string.len("mislua")
+rep = string.rep("ab", 2)
+fmt = string.format("%s=%d", "x", 7)
+""")
+	_check("string.find hit", _g(r, "has") != null, true)
+	_check("string.find miss", _g(r, "no"), null)
+	_check("string.upper", _g(r, "up"), "ABC")
+	_check("string.lower", _g(r, "lo"), "abc")
+	_check("string.sub", _g(r, "sub"), "mis")
+	_check("string.len", _g(r, "ln"), 6.0)
+	_check("string.rep", _g(r, "rep"), "abab")
+	_check("string.format", _g(r, "fmt"), "x=7")
 
 func _test_pairs():
 	var r = _run("""
@@ -535,6 +595,124 @@ else
 end
 """, 2, {"script": {"name": "T", "parent_id": "", "parent_block": null}})
 	_check("script parent falsy", _g(r, "res"), "no")
+
+func _test_keyword_fields():
+	# Ключевые слова после '.' / ':' — это имена свойств: players.local,
+	# script.end и т.п. Раньше парсер падал «expected field name».
+	var mock := LocalFieldMock.new()
+	var r = _run("x = players.local.alive\ny = mockobj.end\n", 2, {
+		"players": mock,
+		"mockobj": {"end": 5},
+	})
+	_check("keyword field local", _g(r, "x"), true)
+	_check("keyword field end", _g(r, "y"), 5)
+
+
+class LocalFieldMock extends RefCounted:
+	func mis_get_prop(prop: String):
+		if prop == "local":
+			return {"alive": true}
+		return null
+
+func _test_hierarchy():
+	# world/workspace/game, безопасные FindFirstChild/IsA, ipairs по
+	# GetChildren(), nil для отсутствующих компонентов.
+	var mock := HierarchyMock.new()
+	var r = _run("""
+engine = world:FindFirstChild("Engine")
+direct = world.Engine
+model = world:FindFirstChild("Model")
+part = world:FindFirstChild("Part", true)
+missing = world:FindFirstChild("Nope")
+isa_block = engine:IsA("Block")
+isa_part = engine:IsA("Part")
+n = 0
+for i, child in ipairs(world:GetChildren()) do
+	n = n + 1
+end
+has_physics = engine.physicsmove
+script_isa = script:IsA("Script")
+""", 2, {"host": mock})
+	_check("hierarchy no error", r.get("err", ""), "")
+	_check("world find engine", _g(r, "engine") != null, true)
+	_check("world direct child", _g(r, "direct") != null, true)
+	_check("world recursive find", _g(r, "part") != null, true)
+	_check("find missing nil", _g(r, "missing"), null)
+	_check("IsA Block", _g(r, "isa_block"), true)
+	_check("IsA Part", _g(r, "isa_part"), true)
+	_check("ipairs GetChildren count", _g(r, "n"), 2.0)
+	_check("missing component nil", _g(r, "has_physics"), null)
+	_check("Script IsA", _g(r, "script_isa"), true)
+
+	# script.parent.parent должен вернуть объект (Model), а не строку Id:
+	# иначе parent:FindFirstChild(...) падает с «attempt to call a nil value».
+	var part_target = MisLuaAPI.create_instance_for_host(mock, "part")
+	var part_parent = part_target.mis_instance_parent() if part_target != null else null
+	_check("parent is instance", part_parent != null, true)
+	_check("parent name", part_parent.mis_instance_name() if part_parent != null else "", "Model")
+
+	# WaitForChild: сначала объекта нет, скрипт спит, затем объект появляется.
+	var rt := MisLuaRuntime.new()
+	var res := rt.run_script("wait_child", """
+late = world:WaitForChild("Late", 2)
+late_found = late ~= nil
+late_name = late and late.Name or "none"
+""", {"host": mock})
+	if not res.has("ok"):
+		failed += 1
+		print("FAIL [WaitForChild] compile: ", res)
+		return
+	rt.process_frame(0.016)
+	_check("WaitForChild waiting", res["entry"]["vm"].globals.get("late", "unset"), "unset")
+	mock.add_late()
+	for i in range(5):
+		rt.process_frame(0.016)
+	_check("WaitForChild found", res["entry"]["vm"].globals.get("late_found", null), true)
+	_check("WaitForChild name", res["entry"]["vm"].globals.get("late_name", null), "Late")
+
+	# Таймаут: объекта нет — возвращается nil, скрипт продолжается.
+	var mock2 := HierarchyMock.new()
+	var rt2 := MisLuaRuntime.new()
+	var res2 := rt2.run_script("wait_timeout", """
+x = world:WaitForChild("Never", 0.05)
+timed_out = x == nil
+""", {"host": mock2})
+	if not res2.has("ok"):
+		failed += 1
+		print("FAIL [WaitForChild timeout] compile: ", res2)
+		return
+	for i in range(10):
+		rt2.process_frame(0.016)
+	_check("WaitForChild timeout nil", res2["entry"]["vm"].globals.get("timed_out", null), true)
+	_check("WaitForChild timeout no error", res2["entry"]["vm"].error, "")
+
+
+class HierarchyMock extends RefCounted:
+	var _objects := {
+		"engine": {"Id": "engine", "Name": "Engine", "Type": "Block", "ParentId": ""},
+		"model": {"Id": "model", "Name": "Model", "Type": "Model", "ParentId": ""},
+		"part": {"Id": "part", "Name": "Part", "Type": "Block", "ParentId": "model"},
+		"light": {"Id": "light", "Name": "Light", "Type": "Light", "ParentId": "engine"},
+	}
+
+	func add_late() -> void:
+		_objects["late"] = {"Id": "late", "Name": "Late", "Type": "Block", "ParentId": ""}
+
+	func mislua_get_instance(id: String) -> Dictionary:
+		return (_objects.get(id, {}) as Dictionary).duplicate(true)
+
+	func mislua_get_children(id: String) -> Array:
+		var out: Array = []
+		for key in _objects:
+			if str(_objects[key].get("ParentId", "")) == id:
+				out.append(str(key))
+		return out
+
+	func mislua_get_block_node(_id: String):
+		return null
+
+	func mislua_get_block_meta(_id: String) -> Dictionary:
+		return {}
 
 func _test_user_sample():
 	# Типичный пользовательский скрипт: бесконечный цикл мигания блока

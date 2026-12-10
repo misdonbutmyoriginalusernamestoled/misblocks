@@ -1,6 +1,8 @@
 extends RefCounted
 class_name MisLuaAPI
 
+const BlockPhysics = preload("res://BlockPhysics.gd")
+
 # ==================== MisLuaAPI.gd ====================
 # Глобальные объекты MisLua: output и apperance (по мини-документации).
 #
@@ -68,7 +70,8 @@ static func create_appearance(target: Object = null) -> Appearance:
 static func create_block_target(block: Node = null, meta: Dictionary = {},
 		on_changed: Callable = Callable(), light_provider: Callable = Callable(),
 		sound_provider: Callable = Callable(), text_provider: Callable = Callable(),
-		click_provider: Callable = Callable()) -> BlockTarget:
+		click_provider: Callable = Callable(), physicsmove_provider: Callable = Callable(),
+		weld_provider: Callable = Callable(), value_provider: Callable = Callable()) -> BlockTarget:
 	var bt := BlockTarget.new()
 	bt._block = block
 	bt._meta = meta
@@ -77,6 +80,9 @@ static func create_block_target(block: Node = null, meta: Dictionary = {},
 	bt._sound_provider = sound_provider
 	bt._text_provider = text_provider
 	bt._click_provider = click_provider
+	bt._physicsmove_provider = physicsmove_provider
+	bt._weld_provider = weld_provider
+	bt._value_provider = value_provider
 	return bt
 
 # Фабрика адаптера Light-компонента. gm - объект с get_entity/update_light_property
@@ -133,6 +139,68 @@ static func create_click_target(gm: Object = null, entity_id: String = "") -> Cl
 		return null
 	return ct
 
+# Фабрика адаптера PhysicsMove-компонента (script.parent.physicsmove).
+static func create_physicsmove_target(gm: Object = null, entity_id: String = "") -> PhysicsMoveTarget:
+	var pt := PhysicsMoveTarget.new()
+	pt._gm = gm
+	pt._entity_id = entity_id
+	var d: Dictionary = {}
+	if gm != null and gm.has_method("get_entity"):
+		d = gm.get_entity(entity_id)
+	if d.is_empty() or str(d.get("Type", "")) != "PhysicsMove":
+		return null
+	return pt
+
+# Фабрика адаптера Weld-компонента (script.parent.weld).
+static func create_weld_target(gm: Object = null, entity_id: String = "") -> WeldTarget:
+	var wt := WeldTarget.new()
+	wt._gm = gm
+	wt._entity_id = entity_id
+	var d: Dictionary = {}
+	if gm != null and gm.has_method("get_entity"):
+		d = gm.get_entity(entity_id)
+	if d.is_empty() or str(d.get("Type", "")) != "Weld":
+		return null
+	return wt
+
+# Фабрика адаптера Value-компонента (script.parent.value).
+#   script.parent.value.type = "Int"
+#   script.parent.value.value = 42
+static func create_value_target(gm: Object = null, entity_id: String = "") -> ValueTarget:
+	var vt := ValueTarget.new()
+	vt._gm = gm
+	vt._entity_id = entity_id
+	var d: Dictionary = {}
+	if gm != null and gm.has_method("get_entity"):
+		d = gm.get_entity(entity_id)
+	if d.is_empty() or str(d.get("Type", "")) != "Value":
+		return null
+	return vt
+
+# Глобал `player` — ЛОКАЛЬНЫЙ игрок. Методы:
+#   player.hurt(20)      -- ранить
+#   player.kill()        -- убить
+#   player.heal(15)      -- вылечить
+#   player.health        -- текущее здоровье (чтение)
+#   player.alive         -- жив ли
+#   player.who           -- "client" (сравнивать с аргументом PlayerTouch)
+# Работает и после респавна: игрок ищется в GameRoot заново.
+static func create_player_target(gm: Object = null) -> PlayerTarget:
+	var pt := PlayerTarget.new()
+	pt._gm = gm
+	return pt
+
+# Глобал `players` — помощник для событий касания:
+#   players.hurt(who, 20)   -- ранить ИМЕННО того, кто коснулся
+#   players.heal(who, 10)
+#   players.kill(who)
+# На каждом клиенте локальный игрок приходит с who == "client", поэтому
+# конструкция корректно ранит только коснувшегося игрока.
+static func create_players_target(gm: Object = null) -> PlayersTarget:
+	var pts := PlayersTarget.new()
+	pts._gm = gm
+	return pts
+
 # Объект `script` (Roblox-стиль): Name / Id / ParentId и доступ к блоку-родителю.
 static func create_script_ref(script_id: String, script_name: String, parent_id: String, parent_block: Object = null) -> ScriptRef:
 	var s := ScriptRef.new()
@@ -141,6 +209,20 @@ static func create_script_ref(script_id: String, script_name: String, parent_id:
 	s.parent_id = parent_id
 	s._parent_block = parent_block
 	return s
+
+# Корень мира для скриптов: world/workspace/game.
+# instance_id "" — виртуальный корень: его дети — все объекты с ParentId "".
+static func create_world_target(host: Object, world_name: String = "World") -> InstanceRef:
+	var w := InstanceRef.new()
+	w._h_name = world_name
+	w._h_class = "World"
+	if host != null and host.has_method("mislua_get_children"):
+		w._h_children_provider = func():
+			return _host_children(host, "")
+	else:
+		w._h_children_provider = func(): return []
+	w._h_parent_provider = func(): return null
+	return w
 
 # Подключить объект к дереву мира. host должен уметь:
 #   mislua_get_instance(id) -> {Id, Name, Type, ParentId}
@@ -189,7 +271,10 @@ static func create_instance_for_host(host: Object, instance_id: String):
 					_component_provider(host, instance_id, "Light"),
 					_component_provider(host, instance_id, "Sound"),
 					_component_provider(host, instance_id, "TextLabel"),
-					_component_provider(host, instance_id, "ClickDetector"))
+					_component_provider(host, instance_id, "ClickDetector"),
+					_component_provider(host, instance_id, "PhysicsMove"),
+					_component_provider(host, instance_id, "Weld"),
+					_component_provider(host, instance_id, "Value"))
 		"Light":
 			target = create_light_target(host, instance_id)
 		"Sound":
@@ -198,6 +283,12 @@ static func create_instance_for_host(host: Object, instance_id: String):
 			target = create_text_target(host, instance_id)
 		"ClickDetector":
 			target = create_click_target(host, instance_id)
+		"PhysicsMove":
+			target = create_physicsmove_target(host, instance_id)
+		"Weld":
+			target = create_weld_target(host, instance_id)
+		"Value":
+			target = create_value_target(host, instance_id)
 	if target == null:
 		if obj_type == "" or obj_type == "Block":
 			return null
@@ -388,9 +479,10 @@ class InstanceBase extends RefCounted:
 	func FindFirstChild(a, b = null, c = null):
 		var args: Array = _h_args(a, b)
 		var child_name := str(args[0])
-		var recursive := bool(c) if a is InstanceBase else bool(b)
-		if a is InstanceBase and c == null:
-			recursive = false
+		# bool(null) в GDScript падает («Nonexistent 'bool' constructor»),
+		# поэтому сравниваем с true явно: это и был баг «FindFirstChild
+		# падает, если объект не найден/аргумент не передан».
+		var recursive: bool = (c == true) if a is InstanceBase else (b == true)
 		return _h_find_child(child_name, recursive)
 
 	func find_first_child(a, b = null, c = null):
@@ -399,9 +491,7 @@ class InstanceBase extends RefCounted:
 	func FindFirstChildOfClass(a, b = null, c = null):
 		var args: Array = _h_args(a, b)
 		var wanted_class := str(args[0])
-		var recursive := bool(c) if a is InstanceBase else bool(b)
-		if a is InstanceBase and c == null:
-			recursive = false
+		var recursive: bool = (c == true) if a is InstanceBase else (b == true)
 		return _h_find_child_of_class(wanted_class, recursive)
 
 	func find_first_child_of_class(a, b = null, c = null):
@@ -438,6 +528,23 @@ class InstanceBase extends RefCounted:
 
 	func find_first_ancestor_of_class(a, b = null, c = null):
 		return FindFirstAncestorOfClass(a, b, c)
+
+	# WaitForChild ждёт появления прямого ребёнка. Само ожидание выполняет VM:
+	# она приостанавливает скрипт и повторяет вызов, пока объект не появится
+	# или не истечёт timeout. Здесь — только сам поиск.
+	func WaitForChild(a, b = null, c = null):
+		var args: Array = _h_args(a, b)
+		return _h_find_child(str(args[0]), false)
+
+	func wait_for_child(a, b = null, c = null):
+		return WaitForChild(a, b, c)
+
+	func WaitForChildOfClass(a, b = null, c = null):
+		var args: Array = _h_args(a, b)
+		return _h_find_child_of_class(str(args[0]), false)
+
+	func wait_for_child_of_class(a, b = null, c = null):
+		return WaitForChildOfClass(a, b, c)
 
 	func GetChildren(_self = null) -> Dictionary:
 		return _h_to_table(_h_children())
@@ -494,7 +601,10 @@ class InstanceRef extends InstanceBase:
 				return mis_instance_class()
 			"parent", "Parent":
 				return mis_instance_parent()
-		return null
+		# Roblox-стиль: world.Engine и model.Part — прямой ребёнок по имени.
+		# Если ребёнка нет, возвращаем null: `if x.SomeChild then ... end`
+		# безопасен и не требует FindFirstChild.
+		return _h_find_child(prop, false)
 
 	func mis_set_prop(_prop: String, _value) -> void:
 		pass
@@ -514,6 +624,9 @@ class BlockTarget extends InstanceBase:
 	var _sound_provider: Callable = Callable()
 	var _text_provider: Callable = Callable()
 	var _click_provider: Callable = Callable()
+	var _physicsmove_provider: Callable = Callable()
+	var _weld_provider: Callable = Callable()
+	var _value_provider: Callable = Callable()
 
 	# Внутренние метаданные блока хранят ключи в нижнем регистре (name/color/
 	# transparency), игровые данные — в верхнем (Name/Color/Transparency).
@@ -672,6 +785,13 @@ class BlockTarget extends InstanceBase:
 
 	# -------------------------------------------------------- поворот
 
+	# Мировой базис блока для lookvector/rightvector/upvector.
+	func _basis() -> Basis:
+		if _block != null and is_instance_valid(_block) and _block is Node3D:
+			return (_block as Node3D).global_transform.basis.orthonormalized()
+		var r := _rot_vec()
+		return Basis.from_euler(Vector3(deg_to_rad(r.x), deg_to_rad(r.y), deg_to_rad(r.z)))
+
 	# Поворот блока в ГРАДУСАХ (в мете/на ноде хранятся радианы, как в Godot).
 	func _rot_vec() -> Vector3:
 		if _block != null and is_instance_valid(_block) and _block is Node3D:
@@ -749,15 +869,50 @@ class BlockTarget extends InstanceBase:
 			if _click_provider.is_valid():
 				return _click_provider.call()
 			return null
+		if prop == "physicsmove" or prop == "PhysicsMove":
+			if _physicsmove_provider.is_valid():
+				return _physicsmove_provider.call()
+			return null
+		if prop == "weld" or prop == "Weld":
+			if _weld_provider.is_valid():
+				return _weld_provider.call()
+			return null
+		if prop == "value" or prop == "Value":
+			if _value_provider.is_valid():
+				return _value_provider.call()
+			return null
 		if prop == "transperency":
 			return float(_meta.get("transparency", _meta.get("Transparency", 0.0)))
+		if prop == "anchored" or prop == "Anchored":
+			return bool(_meta.get("anchored", _meta.get("Anchored", true)))
+		if prop == "can_collide" or prop == "CanCollide" or prop == "canCollide":
+			return bool(_meta.get("can_collide", _meta.get("CanCollide", true)))
+		if prop == "locked" or prop == "Locked":
+			return bool(_meta.get("locked", _meta.get("Locked", false)))
 		if prop == "Name":
+			# Иерархическое имя (bind_hierarchy) — то же, что вернёт
+			# FindFirstChild/GetChildren. Метаданные — запасной вариант,
+			# если объект создан без привязки к дереву.
+			if _h_name != "":
+				return _h_name
 			return _meta.get("Name", _meta.get("name", ""))
 		if prop == "ClassName" or prop == "className":
 			return mis_instance_class()
 		if prop == "pos" or prop == "Position":
 			var p := _pos_vec()
 			return {"x": p.x, "y": p.y, "z": p.z}
+		# Roblox-стиль: script.parent.lookvector — куда смотрит блок.
+		# Именно это значение обычно кладут в physicsmove.lookvector, чтобы
+		# тяга шла вдоль «носа» блока, а не по фиксированной оси.
+		if prop == "lookvector" or prop == "LookVector" or prop == "forward":
+			var fwd := _basis().z * -1.0
+			return {"x": fwd.x, "y": fwd.y, "z": fwd.z}
+		if prop == "rightvector" or prop == "RightVector":
+			var right := _basis().x
+			return {"x": right.x, "y": right.y, "z": right.z}
+		if prop == "upvector" or prop == "UpVector":
+			var up := _basis().y
+			return {"x": up.x, "y": up.y, "z": up.z}
 		if prop == "size" or prop == "Size":
 			var s := _size_vec()
 			return {"x": s.x, "y": s.y, "z": s.z}
@@ -772,6 +927,14 @@ class BlockTarget extends InstanceBase:
 			# совпадать независимо от того, кто записал цвет.
 			return "#" + _color().to_html(false)
 		if prop == "parent" or prop == "Parent":
+			# Roblox-семантика: parent — это объект, а не его Id. Иначе
+			# script.parent.parent возвращает строку, и вызов
+			# script.parent.parent:FindFirstChild(...) падает
+			# («attempt to call a nil value»). Если иерархия не привязана
+			# (объект создан в тесте без bind_hierarchy), отдаём Id строкой.
+			var parent_obj = mis_instance_parent()
+			if parent_obj != null:
+				return parent_obj
 			return str(_meta.get("parent_id", _meta.get("ParentId", "")))
 		return null
 
@@ -783,6 +946,35 @@ class BlockTarget extends InstanceBase:
 			if not is_finite(t):
 				t = 0.0
 			mis_set_transparency(clampf(t, 0.0, 1.0))
+		elif prop == "anchored" or prop == "Anchored":
+			var frozen := bool(value)
+			_meta["anchored"] = frozen
+			_meta["Anchored"] = frozen
+			if _block != null and is_instance_valid(_block):
+				_block.set_meta("anchored", frozen)
+				# В игре (мир собран WorldBuilder) флаг сразу меняет физику.
+				if bool(_block.get_meta("runtime_physics", false)):
+					BlockPhysics.set_anchored(_block, frozen)
+			if _on_changed.is_valid():
+				_on_changed.call()
+		elif prop == "locked" or prop == "Locked":
+			var is_locked := bool(value)
+			_meta["locked"] = is_locked
+			_meta["Locked"] = is_locked
+			if _block != null and is_instance_valid(_block):
+				_block.set_meta("locked", is_locked)
+			if _on_changed.is_valid():
+				_on_changed.call()
+		elif prop == "can_collide" or prop == "CanCollide" or prop == "canCollide":
+			var collides := bool(value)
+			_meta["can_collide"] = collides
+			_meta["CanCollide"] = collides
+			if _block != null and is_instance_valid(_block):
+				_block.set_meta("can_collide", collides)
+				if bool(_block.get_meta("runtime_physics", false)):
+					BlockPhysics.apply_can_collide(_block)
+			if _on_changed.is_valid():
+				_on_changed.call()
 		elif prop == "pos" or prop == "Position":
 			_apply_pos_value(value)
 		elif prop == "size" or prop == "Size":
@@ -848,7 +1040,9 @@ class BlockTarget extends InstanceBase:
 		# Материал на инстансе (override), а не в меше — не влияет на другие
 		# блоки и не конфликтует с общей геометрией.
 		var old = mi.get_surface_override_material(0)
-		var base_mat: BaseMaterial3D = old if old is StandardMaterial3D else StandardMaterial3D.new()
+		var base_mat: BaseMaterial3D = StandardMaterial3D.new()
+		if old is StandardMaterial3D:
+			base_mat = old.duplicate() as StandardMaterial3D
 		base_mat.albedo_color = Color(color.r, color.g, color.b, alpha)
 		if alpha < 1.0:
 			base_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
@@ -1105,6 +1299,299 @@ class SoundTarget extends InstanceBase:
 			"looped":
 				set_looped(value)
 
+# ---------------------------------------------------------------- physicsmove
+
+# Адаптер компонента PhysicsMove (сущность типа PhysicsMove). Доступ через
+# script.parent.physicsmove:
+#   script.parent.physicsmove.lookvector = {x=0, y=1, z=0}
+#   script.parent.physicsmove.force = 80
+#   script.parent.physicsmove.speed = 12
+#   script.parent.physicsmove.enabled = false
+class PhysicsMoveTarget extends InstanceBase:
+	var _gm: Object = null
+	var _entity_id := ""
+
+	func _data() -> Dictionary:
+		if _gm == null or not is_instance_valid(_gm) or not _gm.has_method("get_entity"):
+			return {}
+		return _gm.get_entity(_entity_id)
+
+	func _apply_prop(prop: String, value) -> bool:
+		if _gm == null or not is_instance_valid(_gm) or not _gm.has_method("update_physicsmove_property"):
+			return false
+		return _gm.update_physicsmove_property(_entity_id, prop, value)
+
+	func _to_f(v, def: float) -> float:
+		if typeof(v) != TYPE_FLOAT and typeof(v) != TYPE_INT:
+			return def
+		var f := float(v)
+		return f if is_finite(f) else def
+
+	func get_lookvector() -> Dictionary:
+		var v = _data().get("LookVector", {"x": 0.0, "y": 1.0, "z": 0.0})
+		if v is Vector3:
+			return {"x": v.x, "y": v.y, "z": v.z}
+		if v is Dictionary:
+			return {
+				"x": float(v.get("x", v.get("X", 0.0))),
+				"y": float(v.get("y", v.get("Y", 1.0))),
+				"z": float(v.get("z", v.get("Z", 0.0)))
+			}
+		return {"x": 0.0, "y": 1.0, "z": 0.0}
+
+	func set_lookvector(v) -> bool:
+		var out := {"x": 0.0, "y": 0.0, "z": 0.0}
+		if v is Vector3:
+			out = {"x": v.x, "y": v.y, "z": v.z}
+		elif v is Dictionary:
+			out = {
+				"x": float(v.get("x", v.get("X", 0.0))),
+				"y": float(v.get("y", v.get("Y", 0.0))),
+				"z": float(v.get("z", v.get("Z", 0.0)))
+			}
+		elif v is Array and v.size() >= 3:
+			out = {"x": float(v[0]), "y": float(v[1]), "z": float(v[2])}
+		else:
+			return false
+		return _apply_prop("LookVector", out)
+
+	# Куда реально смотрит нос состава СЕЙЧАС (локальная -Z тела в мире).
+	# В Lua: `pm.forward_direction` или `pm:get_forward_direction()`.
+	# Удобно для поворота тяги вслед за корпусом:
+	#   local f = pm.forward_direction
+	#   pm.lookvector = {x = f.x, y = 0, z = f.z}
+	func get_forward_direction(_self = null) -> Dictionary:
+		var v := Vector3(0.0, 0.0, -1.0)
+		if _gm != null and is_instance_valid(_gm) and _gm.has_method("get_physicsmove_forward"):
+			v = _gm.get_physicsmove_forward(_entity_id)
+		return {"x": v.x, "y": v.y, "z": v.z}
+
+	# Правая сторона состава (локальная ось X тела в мире).
+	func get_right_direction(_self = null) -> Dictionary:
+		var v := Vector3(1.0, 0.0, 0.0)
+		if _gm != null and is_instance_valid(_gm) and _gm.has_method("get_physicsmove_right"):
+			v = _gm.get_physicsmove_right(_entity_id)
+		return {"x": v.x, "y": v.y, "z": v.z}
+
+	func get_force() -> float:
+		return _to_f(_data().get("Force", 50.0), 50.0)
+	func set_force(v) -> bool:
+		# Отрицательная сила — тормоз/реверс (тяга против LookVector).
+		return _apply_prop("Force", _to_f(v, 50.0))
+
+	# Чтение `speed` — ТЕКУЩАЯ скорость вдоль LookVector (со знаком),
+	# запись — лимит скорости (как поле Speed в редакторе). Так скрипты
+	# вида `if pm.speed < 1 then ... end` понимают, что поезд встал.
+	# Лимит отдельно доступен как `maxspeed`.
+	func get_speed() -> float:
+		if _gm != null and is_instance_valid(_gm) and _gm.has_method("get_physicsmove_velocity"):
+			return float(_gm.get_physicsmove_velocity(_entity_id))
+		return 0.0
+	func set_speed(v) -> bool:
+		return _apply_prop("Speed", maxf(0.0, _to_f(v, 10.0)))
+
+	func get_maxspeed() -> float:
+		return _to_f(_data().get("Speed", 10.0), 10.0)
+	func set_maxspeed(v) -> bool:
+		return _apply_prop("Speed", maxf(0.0, _to_f(v, 10.0)))
+
+	func get_enabled() -> bool:
+		return bool(_data().get("Enabled", true))
+	func set_enabled(v) -> bool:
+		return _apply_prop("Enabled", bool(v))
+
+	# AntiGravity: тело не падает на рельсы/пол (ездит «на подвесе»).
+	# Для поездов это убирает трение о рельсы и закручивание состава.
+	func get_antigravity() -> bool:
+		return bool(_data().get("AntiGravity", false))
+	func set_antigravity(v) -> bool:
+		return _apply_prop("AntiGravity", bool(v))
+
+	# IgnoreWorld: тело не сталкивается с декорациями/рельсами, но остаётся
+	# твёрдым для игроков — состав не «взбирается» на стыки рельсов.
+	func get_ignoreworld() -> bool:
+		return bool(_data().get("IgnoreWorld", false))
+	func set_ignoreworld(v) -> bool:
+		return _apply_prop("IgnoreWorld", bool(v))
+
+	# FollowRails: вести тело по центрам сегментов Rails (позиция + поворот).
+	func get_followrails() -> bool:
+		return bool(_data().get("FollowRails", false))
+	func set_followrails(v) -> bool:
+		return _apply_prop("FollowRails", bool(v))
+
+	# AlignToDirection: корпус доворачивается по направлению тяги. Нужно
+	# поезду на маршруте: на повороте вагон не едет боком.
+	func get_aligndirection() -> bool:
+		return bool(_data().get("AlignToDirection", false))
+	func set_aligndirection(v) -> bool:
+		return _apply_prop("AlignToDirection", bool(v))
+
+	func mis_get_prop(prop: String):
+		match prop.to_lower():
+			"lookvector", "look", "direction", "dir":
+				return get_lookvector()
+			"forward_direction", "forward", "fwd", "nose":
+				return get_forward_direction()
+			"right_direction", "right":
+				return get_right_direction()
+			"force":
+				return get_force()
+			"speed":
+				return get_speed()
+			"maxspeed":
+				return get_maxspeed()
+			"enabled":
+				return get_enabled()
+			"antigravity", "gravity":
+				return get_antigravity()
+			"ignoreworld", "ghost":
+				return get_ignoreworld()
+			"aligndirection", "aligntodirection":
+				return get_aligndirection()
+			"followrails", "rails":
+				return get_followrails()
+		return null
+
+	func mis_set_prop(prop: String, value) -> void:
+		match prop.to_lower():
+			"lookvector", "look", "direction", "dir":
+				set_lookvector(value)
+			"force":
+				set_force(value)
+			"speed":
+				set_speed(value)
+			"maxspeed":
+				set_maxspeed(value)
+			"enabled":
+				set_enabled(value)
+			"antigravity", "gravity":
+				set_antigravity(value)
+			"ignoreworld", "ghost":
+				set_ignoreworld(value)
+			"aligndirection", "aligntodirection":
+				set_aligndirection(value)
+			"followrails", "rails":
+				set_followrails(value)
+
+# ---------------------------------------------------------------- weld
+
+# Адаптер компонента Weld (сущность типа Weld). Доступ через script.parent.weld:
+#   script.parent.weld.c0 = "block_id"   -- к чему крепим
+#   script.parent.weld.c1 = "block_id"   -- какой блок крепим
+class WeldTarget extends InstanceBase:
+	var _gm: Object = null
+	var _entity_id := ""
+
+	func _data() -> Dictionary:
+		if _gm == null or not is_instance_valid(_gm) or not _gm.has_method("get_entity"):
+			return {}
+		return _gm.get_entity(_entity_id)
+
+	func _apply_prop(prop: String, value) -> bool:
+		if _gm == null or not is_instance_valid(_gm) or not _gm.has_method("update_weld_property"):
+			return false
+		return _gm.update_weld_property(_entity_id, prop, value)
+
+	func get_c0() -> String:
+		return str(_data().get("C0", ""))
+	func set_c0(v) -> bool:
+		return _apply_prop("C0", str(v))
+
+	func get_c1() -> String:
+		return str(_data().get("C1", ""))
+	func set_c1(v) -> bool:
+		return _apply_prop("C1", str(v))
+
+	func mis_get_prop(prop: String):
+		match prop.to_lower():
+			"c0":
+				return get_c0()
+			"c1":
+				return get_c1()
+		return null
+
+	func mis_set_prop(prop: String, value) -> void:
+		match prop.to_lower():
+			"c0":
+				set_c0(value)
+			"c1":
+				set_c1(value)
+
+# ---------------------------------------------------------------- value
+
+# Адаптер компонента Value (сущность типа Value). Доступ через
+# script.parent.value:
+#   script.parent.value.type  = "Bool" | "Int" | "String"
+#   script.parent.value.value = true / 42 / "text"
+# При смене типа значение конвертируется (Bool→Int→String).
+class ValueTarget extends InstanceBase:
+	var _gm: Object = null
+	var _entity_id := ""
+
+	func _data() -> Dictionary:
+		if _gm == null or not is_instance_valid(_gm) or not _gm.has_method("get_entity"):
+			return {}
+		return _gm.get_entity(_entity_id)
+
+	func _apply_prop(prop: String, value) -> bool:
+		if _gm == null or not is_instance_valid(_gm) or not _gm.has_method("update_value_property"):
+			return false
+		return _gm.update_value_property(_entity_id, prop, value)
+
+	func get_type() -> String:
+		var t := str(_data().get("ValueType", "Bool")).capitalize()
+		if t == "Int" or t == "Integer" or t == "Number":
+			return "Int"
+		if t == "String" or t == "Text":
+			return "String"
+		return "Bool"
+
+	func set_type(v) -> bool:
+		var t := str(v).strip_edges().capitalize()
+		if t == "Integer" or t == "Number":
+			t = "Int"
+		if t == "Text":
+			t = "String"
+		if not ["Bool", "Int", "String"].has(t):
+			return false
+		return _apply_prop("ValueType", t)
+
+	func get_value():
+		var data := _data()
+		var t := str(data.get("ValueType", "Bool")).capitalize()
+		var v = data.get("Value", false)
+		if t == "Int" or t == "Integer" or t == "Number":
+			if typeof(v) == TYPE_INT or typeof(v) == TYPE_FLOAT:
+				return int(v)
+			var si := str(v).strip_edges()
+			return int(si) if si.is_valid_int() else 0
+		if t == "String" or t == "Text":
+			return str(v)
+		if typeof(v) == TYPE_BOOL:
+			return v
+		if typeof(v) == TYPE_INT or typeof(v) == TYPE_FLOAT:
+			return float(v) != 0.0
+		return str(v).strip_edges().to_lower() in ["true", "1", "yes", "on"]
+
+	func set_value(v) -> bool:
+		return _apply_prop("Value", v)
+
+	func mis_get_prop(prop: String):
+		match prop.to_lower():
+			"type", "valuetype":
+				return get_type()
+			"value":
+				return get_value()
+		return null
+
+	func mis_set_prop(prop: String, value) -> void:
+		match prop.to_lower():
+			"type", "valuetype":
+				set_type(value)
+			"value":
+				set_value(value)
+
 # ---------------------------------------------------------------- textlabel
 
 # Адаптер компонента TextLabel (сущность типа TextLabel), прикреплённого к
@@ -1314,6 +1801,158 @@ class ClickDetectorTarget extends InstanceBase:
 			"maxdistance":
 				set_maxdistance(value)
 
+# ---------------------------------------------------------------- player / players
+
+# Адаптер ЛОКАЛЬНОГО игрока для скриптов MisLua.
+class PlayerTarget extends RefCounted:
+	var _gm: Object = null
+
+	func _player():
+		if _gm == null or not is_instance_valid(_gm):
+			return null
+		var p = _gm.get("player")
+		if p == null or not is_instance_valid(p):
+			return null
+		return p
+
+	func mis_get_prop(prop: String):
+		var p = _player()
+		match prop.to_lower():
+			"health", "hp":
+				return p.health if p != null else 0.0
+			"max_health", "maxhealth", "maxhp":
+				return p.max_health if p != null else 0.0
+			"alive", "is_alive":
+				return p != null and not bool(p.is_dead)
+			"dead", "is_dead":
+				return p == null or bool(p.is_dead)
+			"who", "name":
+				return "client"
+			"pos", "position":
+				if p == null:
+					return {"x": 0.0, "y": 0.0, "z": 0.0}
+				return {"x": p.global_position.x, "y": p.global_position.y,
+						"z": p.global_position.z}
+			"x":
+				return p.global_position.x if p != null else 0.0
+			"y":
+				return p.global_position.y if p != null else 0.0
+			"z":
+				return p.global_position.z if p != null else 0.0
+		return null
+
+	func mis_set_prop(prop: String, value) -> void:
+		match prop.to_lower():
+			"health", "hp":
+				set_health(float(value))
+
+	# Ранить. amount — сколько здоровья отнять.
+	func hurt(amount) -> bool:
+		var p = _player()
+		if p == null:
+			return false
+		p.take_damage(float(amount))
+		return true
+
+	# Синонимы hurt: damage / take_damage.
+	func damage(amount) -> bool:
+		return hurt(amount)
+
+	func take_damage(amount) -> bool:
+		return hurt(amount)
+
+	# Вылечить (не выше максимума).
+	func heal(amount) -> bool:
+		var p = _player()
+		if p == null:
+			return false
+		p.heal(float(amount))
+		return true
+
+	# Убить сразу (с эффектом разлёта частей).
+	func kill() -> bool:
+		var p = _player()
+		if p == null:
+			return false
+		p.kill()
+		return true
+
+	# Установить здоровье напрямую (0..100).
+	func set_health(value) -> bool:
+		var p = _player()
+		if p == null:
+			return false
+		p.set_health(float(value))
+		return true
+
+	# Респавн на точке появления.
+	func respawn() -> bool:
+		var p = _player()
+		if p == null:
+			return false
+		p.respawn()
+		return true
+
+
+# Адаптер `players`: удобные вызовы для PlayerTouch(who).
+class PlayersTarget extends RefCounted:
+	var _gm: Object = null
+
+	func _local():
+		if _gm == null or not is_instance_valid(_gm):
+			return null
+		var p = _gm.get("player")
+		if p == null or not is_instance_valid(p):
+			return null
+		return p
+
+	# Локальный ли это игрок? (на каждом клиенте свой игрок — "client")
+	func _is_local(who: String) -> bool:
+		var w := who.strip_edges().to_lower()
+		if w == "" or w == "client" or w == "local" or w == "me":
+			return true
+		var p = _local()
+		if p != null and str(p.name).to_lower() == w:
+			return true
+		return false
+
+	func mis_get_prop(prop: String):
+		match prop.to_lower():
+			"local":
+				var pt := PlayerTarget.new()
+				pt._gm = _gm
+				return pt
+			"alive", "count":
+				return 1 if _local() != null else 0
+		return null
+
+	func hurt(who, amount) -> bool:
+		if not _is_local(str(who)):
+			return false
+		var p = _local()
+		if p == null:
+			return false
+		p.take_damage(float(amount))
+		return true
+
+	func heal(who, amount) -> bool:
+		if not _is_local(str(who)):
+			return false
+		var p = _local()
+		if p == null:
+			return false
+		p.heal(float(amount))
+		return true
+
+	func kill(who) -> bool:
+		if not _is_local(str(who)):
+			return false
+		var p = _local()
+		if p == null:
+			return false
+		p.kill()
+		return true
+
 # ---------------------------------------------------------------- daycycle
 
 # Глобальный объект `daycycle`: время суток и цикл дня/ночи из скрипта.
@@ -1402,10 +2041,20 @@ class ScriptRef extends RefCounted:
 				return script_id
 			"ParentId":
 				return parent_id
+			"ClassName", "className":
+				return "Script"
 		return null
 
 	func mis_set_prop(prop: String, value) -> void:
 		pass
+
+	func IsA(a, b = null):
+		var wanted := str(b) if a is ScriptRef else str(a)
+		return wanted == "Script" or wanted == "LuaSourceContainer" \
+				or wanted == "Instance"
+
+	func is_a(a, b = null):
+		return IsA(a, b)
 
 # ---------------------------------------------------------------- output
 

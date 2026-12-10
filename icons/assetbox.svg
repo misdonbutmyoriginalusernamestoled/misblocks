@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   width="16"
+   height="16"
+   viewBox="0 0 16 16"
+   version="1.1"
+   id="svgAssetBox"
+   sodipodi:docname="assetbox.svg"
+   inkscape:version="1.4.4 (dcaf3e7d9e, 2026-05-05)"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns:xlink="http://www.w3.org/1999/xlink"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview
+     id="namedview8"
+     pagecolor="#ffffff"
+     bordercolor="#000000"
+     borderopacity="0.25"
+     inkscape:showpageshadow="2"
+     inkscape:pageopacity="0.0"
+     inkscape:pagecheckerboard="0"
+     inkscape:deskcolor="#d1d1d1"
+     inkscape:zoom="6.8828125"
+     inkscape:cx="-5.6662883"
+     inkscape:cy="23.028377"
+     inkscape:window-width="1920"
+     inkscape:window-height="1131"
+     inkscape:window-x="0"
+     inkscape:window-y="0"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="svgAssetBox" />
+  <defs
+     id="defs6">
+    <inkscape:path-effect
+       effect="spiro"
+       id="path-effect9"
+       is_visible="true"
+       lpeversion="1" />
+    <linearGradient
+       id="linearGradient9"
+       x1="5.2999998"
+       y1="1.5"
+       x2="5.2999998"
+       y2="6.8999999"
+       gradientUnits="userSpaceOnUse"
+       gradientTransform="matrix(1.3497709,0,0,1.3497709,-7.672255,3.540301)">
+      <stop
+         offset="0"
+         stop-color="#c88af0"
+         id="stop8"
+         style="stop-color:#8af095;stop-opacity:1;" />
+      <stop
+         offset="1"
+         stop-color="#5e1e8c"
+         id="stop9"
+         style="stop-color:#2d8c1e;stop-opacity:1;" />
+    </linearGradient>
+    <linearGradient
+       id="boxFront"
+       x1="0.80622462"
+       y1="8.6824713"
+       x2="0.80622462"
+       y2="19.969616"
+       gradientTransform="matrix(1.2403491,0,0,0.80622462,0,-1.2328218)"
+       gradientUnits="userSpaceOnUse">
+      <stop
+         offset="0"
+         stop-color="#f7c96b"
+         id="stop1" />
+      <stop
+         offset="1"
+         stop-color="#b96f16"
+         id="stop2" />
+    </linearGradient>
+    <linearGradient
+       id="boxTop"
+       x1="0"
+       y1="0"
+       x2="0"
+       y2="1">
+      <stop
+         offset="0"
+         stop-color="#fff0c2"
+         id="stop3" />
+      <stop
+         offset="1"
+         stop-color="#e8b455"
+         id="stop4" />
+    </linearGradient>
+    <linearGradient
+       id="cube"
+       x1="5.2999998"
+       y1="1.5"
+       x2="5.2999998"
+       y2="6.8999999"
+       gradientUnits="userSpaceOnUse"
+       gradientTransform="matrix(1.3497709,0,0,1.3497709,-7.8023404,1.6441578)">
+      <stop
+         offset="0"
+         stop-color="#c88af0"
+         id="stop5" />
+      <stop
+         offset="1"
+         stop-color="#5e1e8c"
+         id="stop6" />
+    </linearGradient>
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#linearGradient9"
+       id="linearGradient8"
+       gradientUnits="userSpaceOnUse"
+       gradientTransform="matrix(1.3986525,0,1.1799478e-8,1.6066069,1.1409139,-4.807715)"
+       x1="5.2999998"
+       y1="1.5"
+       x2="5.2999998"
+       y2="6.8999999" />
+  </defs>
+  <!-- открытая коробка-хранилище -->
+  <rect
+     x="-0.10864682"
+     y="4.2087216"
+     width="6.2089458"
+     height="6.2089458"
+     rx="0.6073969"
+     fill="url(#cube)"
+     stroke="#3d1461"
+     stroke-width="1.07982"
+     id="rect7"
+     style="fill:url(#cube)"
+     transform="rotate(-15)" />
+  <rect
+     x="9.1132326"
+     y="-1.7551622"
+     width="6.4338012"
+     height="7.3903913"
+     rx="0.62939364"
+     fill="url(#cube)"
+     stroke="#3d1461"
+     stroke-width="1.19923"
+     id="rect8"
+     style="fill:url(#linearGradient8);stroke:#166114;stroke-opacity:1"
+     transform="matrix(0.91789071,0.39683327,-0.28829842,0.95754061,0,0)" />
+  <path
+     d="m 1.4,6.1671782 6.6,3 6.6,-3 v 5.2999998 l -6.6,3 -6.6,-3 z"
+     fill="url(#boxFront)"
+     stroke="#6e3f08"
+     stroke-width="0.8"
+     stroke-linejoin="round"
+     id="path6"
+     style="fill:url(#boxFront)" />
+  <!-- готовая модель внутри/над коробкой -->
+  <!-- блик на крышке -->
+  <path
+     style="fill:#d0e8ff;stroke:#6e3f08;stroke-width:0.396;stroke-linecap:square;stroke-opacity:1"
+     d="m 8.0272418,10.206583 v 5.557322 c 0,0.0052 -5.36e-5,0.01052 -0.00115,0.01564 -0.0011,0.0051 -0.00326,0.01007 -0.00667,0.01405 -0.00341,0.004 -0.00805,0.0069 -0.013144,0.0081 -0.0051,0.0012 -0.010594,6.85e-4 -0.015354,-0.0015"
+     id="path9"
+     inkscape:path-effect="#path-effect9"
+     inkscape:original-d="m 8.0272418,10.206583 c 0,1.876656 0,3.716989 0,5.557322 0,1.840333 -0.024215,0.02421 -0.036322,0.03632"
+     transform="matrix(1.8027634,0,0,0.89304927,-6.4602648,0.22086579)" />
+  <rect
+     style="fill:#6e3f08;fill-opacity:1;stroke:#6e3f08;stroke-width:0.396;stroke-linecap:square;stroke-opacity:1"
+     id="rect9"
+     width="2.5940626"
+     height="0.59072709"
+     x="6.3192706"
+     y="6.0047498"
+     rx="0.6073969"
+     transform="rotate(23.271856)" />
+</svg>

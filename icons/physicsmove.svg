@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   width="16"
+   height="16"
+   viewBox="0 0 16 16"
+   version="1.1"
+   id="svgPhysicsMove"
+   sodipodi:docname="physicsmove.svg"
+   inkscape:version="1.4.4 (dcaf3e7d9e, 2026-05-05)"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns:xlink="http://www.w3.org/1999/xlink"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview
+     id="namedview5"
+     pagecolor="#ffffff"
+     bordercolor="#000000"
+     borderopacity="0.25"
+     inkscape:showpageshadow="2"
+     inkscape:pageopacity="0.0"
+     inkscape:pagecheckerboard="0"
+     inkscape:deskcolor="#d1d1d1"
+     inkscape:zoom="13.765625"
+     inkscape:cx="-7.84563"
+     inkscape:cy="11.514188"
+     inkscape:window-width="1920"
+     inkscape:window-height="1131"
+     inkscape:window-x="0"
+     inkscape:window-y="0"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="svgPhysicsMove" />
+  <defs
+     id="defs4">
+    <linearGradient
+       id="linearGradient7"
+       x1="0.47840502"
+       y1="7.8189497"
+       x2="0.47840502"
+       y2="14.818771"
+       gradientTransform="matrix(0.99288248,0,0,1.0071685,4.3041998,0.07264475)"
+       gradientUnits="userSpaceOnUse">
+      <stop
+         offset="0"
+         stop-color="#c8ecff"
+         id="stop6"
+         style="stop-color:#c8ecff;stop-opacity:0.35988137;" />
+      <stop
+         offset="1"
+         stop-color="#1890d0"
+         id="stop7"
+         style="stop-color:#1890d0;stop-opacity:0.36000001;" />
+    </linearGradient>
+    <linearGradient
+       id="block"
+       x1="0.47840502"
+       y1="7.8189497"
+       x2="0.47840502"
+       y2="14.818771"
+       gradientTransform="matrix(0.99288248,0,0,1.0071685,4.3041998,0.07264475)"
+       gradientUnits="userSpaceOnUse">
+      <stop
+         offset="0"
+         stop-color="#c8ecff"
+         id="stop1" />
+      <stop
+         offset="1"
+         stop-color="#1890d0"
+         id="stop2" />
+    </linearGradient>
+    <linearGradient
+       id="force"
+       x1="6.8361688"
+       y1="13.581418"
+       x2="14.068865"
+       y2="6.3487225"
+       gradientTransform="matrix(1.0715123,0,0,0.93326042,-0.01816118,0.01816118)"
+       gradientUnits="userSpaceOnUse">
+      <stop
+         offset="0"
+         stop-color="#20a060"
+         id="stop3" />
+      <stop
+         offset="1"
+         stop-color="#b8ffcc"
+         id="stop4" />
+    </linearGradient>
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#block"
+       id="linearGradient6"
+       gradientUnits="userSpaceOnUse"
+       gradientTransform="matrix(0.99288248,0,0,1.0071685,4.3041998,-6.4257204)"
+       x1="0.47840502"
+       y1="7.8189497"
+       x2="0.47840502"
+       y2="14.818771" />
+  </defs>
+  <!-- блок, к которому приложена сила -->
+  <rect
+     x="5.2041998"
+     y="1.8742793"
+     width="6.0999999"
+     height="6.1999998"
+     rx="0.60000002"
+     fill="url(#block)"
+     stroke="#0b4c70"
+     stroke-width="0.85"
+     id="rect4"
+     style="fill:url(#linearGradient6)" />
+  <!-- линии движения позади блока -->
+  <path
+     d="m 6.1109054,9.7770194 v 3.3999996 m 2.2,-2.3 v 3.4 M 10.410905,9.5770194 v 2.4999996"
+     fill="none"
+     stroke="#7fd2ff"
+     stroke-width="0.9"
+     stroke-linecap="round"
+     id="path4" />
+  <!-- вектор силы: вправо и вверх -->
+</svg>

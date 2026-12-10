@@ -13,7 +13,19 @@ class_name MisLuaVM
 # Ссылка на глобальный класс MisLuaCompiler (без preload-зависимости)
 # прямой доступ к опкодам: MisLuaCompiler.OP_*
 
-var frames: Array = []     # {"code","ip","locals","base","name"}
+# «Коробка» для локали, которую захватило замыкание: внешняя функция и
+# вложенная видят один и тот же объект и, значит, одно значение.
+class MisLuaBox:
+	var v = null
+	func _init(initial = null):
+		v = initial
+
+static func _unbox(value):
+	if value is MisLuaBox:
+		return value.v
+	return value
+
+var frames: Array = []     # {"code","ip","locals","base","name","upvals"}
 var stack: Array = []
 var globals: Dictionary = {}
 var now := 0.0
@@ -55,7 +67,7 @@ var _main_wake := -1.0
 func setup(p_globals: Dictionary, p_code: Array, p_name: String):
 	globals = p_globals
 	script_name = p_name
-	frames.append({"code": p_code, "ip": 0, "locals": [], "base": 0, "name": "<main>"})
+	frames.append({"code": p_code, "ip": 0, "locals": [], "base": 0, "name": "<main>", "upvals": []})
 	done = false
 	error = ""
 	error_line = 0
@@ -179,15 +191,56 @@ func _step() -> String:
 		MisLuaCompiler.OP_GETL:
 			var locs: Array = f["locals"]
 			if ins[1] >= 0 and ins[1] < locs.size():
-				stack.append(locs[ins[1]])
+				stack.append(_unbox(locs[ins[1]]))
 			else:
 				stack.append(null)
 		MisLuaCompiler.OP_SETL:
 			var locs2: Array = f["locals"]
 			if ins[1] >= 0 and ins[1] < locs2.size():
-				locs2[ins[1]] = _pop()
+				var nv = _pop()
+				if locs2[ins[1]] is MisLuaBox:
+					locs2[ins[1]].v = nv
+				else:
+					locs2[ins[1]] = nv
 			else:
 				_pop()
+		MisLuaCompiler.OP_GETU:
+			var ups: Array = f.get("upvals", [])
+			if ins[1] >= 0 and ins[1] < ups.size():
+				stack.append(_unbox(ups[ins[1]]))
+			else:
+				stack.append(null)
+		MisLuaCompiler.OP_SETU:
+			var ups2: Array = f.get("upvals", [])
+			if ins[1] >= 0 and ins[1] < ups2.size():
+				var uv = _pop()
+				if ups2[ins[1]] is MisLuaBox:
+					ups2[ins[1]].v = uv
+				else:
+					ups2[ins[1]] = uv
+			else:
+				_pop()
+		MisLuaCompiler.OP_CLOSURE:
+			var fn_def: Dictionary = ins[1]
+			var closure := fn_def.duplicate(true)
+			var captured: Array = []
+			var flocals: Array = f["locals"]
+			var fupvals: Array = f.get("upvals", [])
+			for desc in fn_def.get("upvals", []):
+				if str(desc.get("kind", "")) == "local":
+					var li := int(desc.get("idx", -1))
+					if li >= 0 and li < flocals.size():
+						captured.append(flocals[li])
+					else:
+						captured.append(MisLuaBox.new())
+				else:
+					var ui := int(desc.get("idx", -1))
+					if ui >= 0 and ui < fupvals.size():
+						captured.append(fupvals[ui])
+					else:
+						captured.append(MisLuaBox.new())
+			closure["upvals_captured"] = captured
+			stack.append(closure)
 		MisLuaCompiler.OP_GETF:
 			var key = _pop()
 			var obj = _pop()
@@ -279,8 +332,13 @@ func _step() -> String:
 				var keys: Array = iter["keys"]
 				if int(iter["i"]) <= keys.size():
 					var k = keys[int(iter["i"]) - 1]
+					var val = null
+					if iter["t"] is Dictionary:
+						val = (iter["t"] as Dictionary).get(k, null)
+					elif iter["t"] is Array:
+						val = (iter["t"] as Array)[int(k) - 1]
 					stack.append(k)
-					stack.append((iter["t"] as Dictionary).get(k, null))
+					stack.append(val)
 				else:
 					stack.append(null)
 					stack.append(null)
@@ -326,7 +384,8 @@ func _step() -> String:
 		MisLuaCompiler.OP_STOP:
 			return "done"
 		MisLuaCompiler.OP_DECL:
-			(f["locals"] as Array).append(null)
+			var boxed := ins[1] != null and int(ins[1]) != 0
+			(f["locals"] as Array).append(MisLuaBox.new() if boxed else null)
 		_:
 			return _fail("unknown opcode " + str(op), line)
 	return "run"
@@ -336,6 +395,53 @@ func _step() -> String:
 func _call(n_args: int, line: int) -> String:
 	if n_args < 0:
 		return _fail("bad argument count", line)
+	# ---------------------------------------------------- WaitForChild/WaitForChildOfClass
+	# Этим методам нужно ЖДАТЬ между кадрами. Обычный Callable синхронный,
+	# поэтому VM распознаёт их до вызова: если ребёнка нет — инструкция
+	# откатывается на один шаг, ставится будильник, и через 30 мс вызов
+	# повторяется. Скрипт при этом не блокирует поток и не съедает бюджет.
+	var func_index := stack.size() - n_args - 1
+	if func_index >= 0:
+		var fv = stack[func_index]
+		if fv is Callable:
+			var method := str(fv.get_method())
+			if method in ["WaitForChild", "wait_for_child",
+					"WaitForChildOfClass", "wait_for_child_of_class"]:
+				var target = fv.get_object()
+				if target is MisLuaAPI.InstanceBase:
+					var colon: bool = n_args >= 1 and stack[func_index + 1] == target
+					var arg_start := func_index + (2 if colon else 1)
+					var arg_count := n_args - (1 if colon else 0)
+					if arg_count >= 1 and arg_start < stack.size():
+						var wanted := str(stack[arg_start])
+						var timeout = null
+						if arg_count >= 2 and _is_number(stack[arg_start + 1]):
+							timeout = maxf(0.0, float(stack[arg_start + 1]))
+						var found = target._h_find_child(wanted, false)
+						if method in ["WaitForChildOfClass", "wait_for_child_of_class"]:
+							found = target._h_find_child_of_class(wanted, false)
+						var fr: Dictionary = frames.back()
+						if found != null:
+							fr.erase("wait_child_ip")
+							fr.erase("wait_child_start")
+						else:
+							var retry_ip := int(fr["ip"]) - 1
+							if int(fr.get("wait_child_ip", -1)) != retry_ip:
+								fr["wait_child_ip"] = retry_ip
+								fr["wait_child_start"] = now
+							var started := float(fr.get("wait_child_start", now))
+							if timeout != null and (now - started) >= float(timeout):
+								# Таймаут: как в Roblox, возвращаем nil.
+								for _i in range(n_args):
+									_pop()
+								_pop()
+								fr.erase("wait_child_ip")
+								fr.erase("wait_child_start")
+								stack.append(null)
+								return "run"
+							fr["ip"] = retry_ip
+							wake_time = now + 0.03
+							return "wait"
 	var args: Array = []
 	for i in range(n_args):
 		args.push_front(_pop())
@@ -346,12 +452,18 @@ func _call(n_args: int, line: int) -> String:
 		if func_value.has("error") and func_value["error"] != "":
 			return _fail("internal: function compile error " + str(func_value["error"]), line)
 		var base := stack.size()
+		var frame_locals := args.duplicate()
+		for bi in func_value.get("boxed_params", []):
+			var pidx := int(bi)
+			if pidx >= 0 and pidx < frame_locals.size():
+				frame_locals[pidx] = MisLuaBox.new(frame_locals[pidx])
 		frames.append({
 			"code": func_value["code"],
 			"ip": 0,
-			"locals": args.duplicate(),
+			"locals": frame_locals,
 			"base": base,
-			"name": str(func_value.get("name", "<anonymous>"))
+			"name": str(func_value.get("name", "<anonymous>")),
+			"upvals": func_value.get("upvals_captured", [])
 		})
 	elif func_value is Callable:
 		var result = func_value.callv(args)
@@ -381,6 +493,20 @@ func call_function(func_name: String, args_in: Array = []) -> bool:
 func has_pending_calls() -> bool:
 	return not pending_calls.is_empty()
 
+
+# Уже выполняется (или ждёт в очереди) обработчик с таким именем?
+# Нужно, чтобы периодические события (PlayerTouch при постоянном касании)
+# не наслаивались друг на друга.
+func has_active_handler(func_name: String) -> bool:
+	for pc in pending_calls:
+		var pf: Variant = pc.get("func", {})
+		if pf is Dictionary and str(pf.get("name", "")) == func_name:
+			return true
+	for f in frames:
+		if bool(f.get("is_event", false)) and str(f.get("name", "")) == func_name:
+			return true
+	return false
+
 # Поднимает следующий отложенный вызов отдельным фреймом поверх главного.
 # Результат события НА СТЕК ГЛАВНОГО НЕ ПОПАДАЕТ (см. _ret: is_event).
 func _push_event_frame() -> void:
@@ -394,13 +520,19 @@ func _push_event_frame() -> void:
 	if frames.size() == 1 and wake_time >= 0.0:
 		_main_wake = wake_time
 		wake_time = -1.0
+	var ev_locals := (pc["args"] as Array).duplicate()
+	for bi in f.get("boxed_params", []):
+		var pidx := int(bi)
+		if pidx >= 0 and pidx < ev_locals.size():
+			ev_locals[pidx] = MisLuaBox.new(ev_locals[pidx])
 	frames.append({
 		"code": f["code"],
 		"ip": 0,
-		"locals": (pc["args"] as Array).duplicate(),
+		"locals": ev_locals,
 		"base": stack.size(),
 		"name": str(f.get("name", "<event>")),
 		"is_event": true,
+		"upvals": f.get("upvals_captured", []),
 	})
 
 func _ret(f: Dictionary) -> String:

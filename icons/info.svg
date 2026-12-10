@@ -5,30 +5,8 @@
    viewBox="0 0 16 16"
    version="1.1"
    id="svg2"
-   sodipodi:docname="info.svg"
-   inkscape:version="1.4.4 (dcaf3e7, 2026-05-05)"
-   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
-   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
    xmlns="http://www.w3.org/2000/svg"
    xmlns:svg="http://www.w3.org/2000/svg">
-  <sodipodi:namedview
-     id="namedview2"
-     pagecolor="#505050"
-     bordercolor="#ffffff"
-     borderopacity="1"
-     inkscape:showpageshadow="0"
-     inkscape:pageopacity="0"
-     inkscape:pagecheckerboard="1"
-     inkscape:deskcolor="#505050"
-     inkscape:zoom="53.607533"
-     inkscape:cx="3.5536051"
-     inkscape:cy="9.2244499"
-     inkscape:window-width="2560"
-     inkscape:window-height="1494"
-     inkscape:window-x="-11"
-     inkscape:window-y="-11"
-     inkscape:window-maximized="1"
-     inkscape:current-layer="svg2" />
   <defs
      id="defs2">
     <linearGradient
@@ -58,16 +36,10 @@
      stroke-width="0.9"
      id="circle2"
      style="stroke:#12107a;stroke-opacity:1" />
-  <text
-     xml:space="preserve"
-     style="font-size:11.9334px;font-family:Montserrat;-inkscape-font-specification:Montserrat;writing-mode:lr-tb;direction:ltr;fill:#ffffff;stroke:#ffffff;stroke-width:0.298335;stroke-linecap:square;stroke-dasharray:none;stroke-opacity:1"
-     x="6.3358335"
-     y="12.284894"
+  <path
+     d="M 7.5172402,12.284894 V 6.0198589 H 8.3645116 V 12.284894 Z M 7.9468426,4.6355845 q -0.2625348,0 -0.4415358,-0.179001 -0.179001,-0.179001 -0.179001,-0.4296024 0,-0.2506014 0.179001,-0.417669 0.179001,-0.179001 0.4415358,-0.179001 0.2625348,0 0.4415358,0.1670676 0.179001,0.1670676 0.179001,0.417669 0,0.2625348 -0.179001,0.4415358 -0.1670676,0.179001 -0.4415358,0.179001 z"
      id="text1"
-     transform="scale(1.0069205,0.99312705)"><tspan
-       sodipodi:role="line"
-       id="tspan1"
-       x="6.3358335"
-       y="12.284894"
-       style="stroke-width:0.298335">i</tspan></text>
+     style="font-size:11.9334px;font-family:Montserrat;-inkscape-font-specification:Montserrat;fill:#ffffff;stroke:#ffffff;stroke-width:0.298335;stroke-linecap:square"
+     transform="scale(1.0069205,0.99312705)"
+     aria-label="i" />
 </svg>

@@ -46,18 +46,18 @@ static func project_dir(project_path: String) -> String:
 # Возвращает "" при ошибке (не звук / не удалось скопировать).
 static func import_sound(src_path: String, project_path: String) -> String:
 	if src_path == "" or not is_supported(src_path):
-		print("🔊 import_sound: неподдерживаемый файл: ", src_path)
+		print("🔊 import_sound: unsupported file: ", src_path)
 		return ""
 	var dir := project_dir(project_path)
 	if dir == "":
-		print("🔊 import_sound: проект не сохранён — звук некуда копировать")
+		print("🔊 import_sound: project is not saved — nowhere to copy the sound")
 		return ""
 	var sounds_dir := dir.path_join(SOUNDS_DIR)
 	# Создаём папку sounds, если её нет
 	if not DirAccess.dir_exists_absolute(sounds_dir):
 		var err := DirAccess.make_dir_recursive_absolute(sounds_dir)
 		if err != OK:
-			print("🔊 import_sound: не удалось создать ", sounds_dir, " (err ", err, ")")
+			print("🔊 import_sound: failed to create ", sounds_dir, " (err ", err, ")")
 			return ""
 	# Уникальное имя
 	var base := src_path.get_file().get_basename()
@@ -68,12 +68,12 @@ static func import_sound(src_path: String, project_path: String) -> String:
 		target_name = base + "_" + str(n) + "." + ext
 		n += 1
 		if n > 999:
-			print("🔊 import_sound: слишком много копий ", base)
+			print("🔊 import_sound: too many copies of ", base)
 			return ""
 	var target_path := sounds_dir.path_join(target_name)
 	var err2 := DirAccess.copy_absolute(src_path, target_path)
 	if err2 != OK:
-		print("🔊 import_sound: копирование не удалось (err ", err2, ")")
+		print("🔊 import_sound: copy failed (err ", err2, ")")
 		return ""
 	print("🔊 import_sound: ", src_path.get_file(), " -> ", SOUNDS_DIR + "/" + target_name)
 	# Относительный путь для проекта — его и храним в .mbproj
@@ -111,7 +111,7 @@ static func resolve_path(rel_path: String, project_path: String) -> String:
 static func load_stream(rel_path: String, project_path: String) -> AudioStream:
 	var full := resolve_path(rel_path, project_path)
 	if full == "":
-		print("🔊 load_stream: файл не найден: ", rel_path)
+		print("🔊 load_stream: file not found: ", rel_path)
 		return null
 	var ext := full.get_extension().to_lower()
 	# Ресурс внутри редактора — грузим обычным путём
@@ -127,5 +127,5 @@ static func load_stream(rel_path: String, project_path: String) -> AudioStream:
 			return AudioStreamOggVorbis.load_from_file(full)
 		"mp3":
 			return AudioStreamMP3.load_from_file(full)
-	print("🔊 load_stream: формат не поддержан: ", ext)
+	print("🔊 load_stream: unsupported format: ", ext)
 	return null

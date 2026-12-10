@@ -12,6 +12,10 @@ class_name ClickDispatcher
 # Также отслеживает КАСАНИЯ (OnTouch / PlayerTouch):
 #   touch        — игрок вошёл в область объекта
 #   playertouch  — то же, но с аргументом who: "client" | <ник> | "any"
+#
+# И КАСАНИЯ ТЕЛАМИ (Touched): движущийся объект с PhysicsMove (поезд,
+# машина) въехал в блок-зону. Скрипту-владельцу тела приходит
+# Touched(target), где target — блок, которого коснулись.
 
 const ClickDetectorNodeScript = preload("res://ClickDetectorNode.gd")
 
@@ -21,6 +25,9 @@ const LAYER_CLICK := 256
 # Сигналы для игрового мира и Lua
 signal touched(block_id: String)
 signal player_touched(block_id: String, who: String)
+# Тело въехало в блок: block_id — зона, mover_id — id PhysicsMove.
+# Из этого сигнала GameRoot делает Lua-событие Touched(target).
+signal body_touched(block_id: String, mover_id: String)
 
 # Камера игрока — через неё строим луч
 var camera: Camera3D = null
@@ -30,6 +37,23 @@ var _detectors: Dictionary = {}
 
 # pair key -> был ли игрок внутри в прошлом кадре (для «вошёл», а не «стоит»)
 var _touching: Dictionary = {}
+# pair key -> время (мс), когда снова послать PlayerTouch, пока игрок внутри.
+# Один раз при входе — мало: скрипт с постоянным уроном должен получать
+# событие, пока игрок стоит на опасном блоке (лавa и т.п.).
+var _touch_next: Dictionary = {}
+const TOUCH_REPEAT_MS := 500
+
+# Касания телами: pair key -> true, пока тело внутри зоны (нужен вход, а не
+# повтор каждый кадр). Шаг точек вдоль корпуса и запас габарита — чтобы
+# быстрое тело не «проскочило» тонкий блок за один кадр.
+var _body_touching: Dictionary = {}
+const BODY_SAMPLE_STEP := 0.8
+const BODY_TOUCH_MARGIN := 0.35
+# Повторное событие для той же пары (тело, зона) — не раньше, чем через
+# 2 секунды. Быстрое тело и дискретные точки могут «мигать» на границе
+# тонкой зоны; без этого Touched сыпался бы каждый кадр.
+const BODY_REARM_MS := 2000
+var _body_next: Dictionary = {}
 
 
 func _ready() -> void:
@@ -132,33 +156,123 @@ func _dispatch_click(screen_pos: Vector2, kind: String) -> void:
 # players: [{"pos": Vector3, "who": String}, ...]. who — "client" для
 # локального игрока или ник удалённого. Ключ _touching учитывает и игрока,
 # и блок: каждый игрок входит/выходит отдельно.
-func update_touches_all(players: Array) -> void:
-	if players.is_empty() or _detectors.is_empty():
+#
+# movers — тела с PhysicsMove: [{"id": String, "samples": [Vector3],
+# "skip": {block_id: true}}, ...]. samples — мировые точки вдоль корпуса,
+# skip — блоки самого тела (чтобы оно не «касалось» само себя).
+func update_touches_all(players: Array, movers: Array = []) -> void:
+	if players.is_empty() and movers.is_empty():
+		return
+	# Касания нужны не только блокам с ClickDetector: скрипт, привязанный к
+	# блоку, тоже должен получать PlayerTouch. Такие блоки регистрируются
+	# только в _block_nodes (без детектора), поэтому обходим объединение.
+	var ids: Dictionary = {}
+	for k in _detectors.keys():
+		ids[k] = true
+	for k in _block_nodes.keys():
+		ids[k] = true
+	if ids.is_empty():
 		return
 	for p in players:
 		var pos: Vector3 = p.get("pos", Vector3.ZERO)
 		var who := str(p.get("who", "client"))
 		if who == "":
 			who = "client"
-		for block_id in _detectors.keys():
-			var det = _detectors[block_id]
-			if det == null or not is_instance_valid(det):
-				continue
+		for block_id in ids.keys():
 			var node: Node3D = _block_node(block_id)
 			if node == null:
 				continue
-			# Разделитель — NUL (char 0): коллизий между никами и id нет.
-			# Явный тип String: char(0) ломает вывод типа у компилятора.
-			var key: String = who + String.chr(0) + block_id
+			# Ключ пары без NUL: строка с NUL у Godot 4.7 ругается
+			# «Unicode parsing error … Unexpected NUL character» каждый кадр.
+			# Длина first-части делает ключ однозначным без разделителя.
+			var key: String = _pair_key(who, str(block_id))
 			var inside := _is_inside(pos, node)
 			var was := bool(_touching.get(key, false))
 			if inside and not was:
 				_touching[key] = true
+				_touch_next[key] = Time.get_ticks_msec() + TOUCH_REPEAT_MS
 				touched.emit(block_id)
 				player_touched.emit(block_id, who)
 				player_touched.emit(block_id, "any")
+			elif inside and was:
+				# ПОВТОРНО, пока игрок внутри: постоянный урон, зоны и т.п.
+				var now_ms := Time.get_ticks_msec()
+				if now_ms >= int(_touch_next.get(key, 0)):
+					_touch_next[key] = now_ms + TOUCH_REPEAT_MS
+					player_touched.emit(block_id, who)
+					player_touched.emit(block_id, "any")
 			elif not inside and was:
 				_touching[key] = false
+				_touch_next.erase(key)
+	_update_mover_touches(movers, ids)
+
+
+# Касания движущимися телами (PhysicsMove). Тело описывается набором
+# мировых точек вдоль корпуса: так работает и повёрнутый поезд, и состав
+# любой длины. Событие — только на ВХОД в зону; выход сбрасывает состояние.
+func _update_mover_touches(movers: Array, ids: Dictionary) -> void:
+	if movers.is_empty():
+		return
+	for m in movers:
+		if typeof(m) != TYPE_DICTIONARY:
+			continue
+		var mover_id := str(m.get("id", ""))
+		var samples: Array = m.get("samples", [])
+		var skip: Dictionary = m.get("skip", {})
+		if mover_id == "" or samples.is_empty():
+			continue
+		for block_id in ids.keys():
+			if skip.has(block_id):
+				continue
+			var node: Node3D = _block_node(block_id)
+			if node == null:
+				continue
+			var inside := false
+			for sp in samples:
+				var p: Vector3 = sp
+				if _point_in_block(p, node, BODY_TOUCH_MARGIN):
+					inside = true
+					break
+			var key: String = _pair_key(mover_id, str(block_id))
+			var was := bool(_body_touching.get(key, false))
+			if inside and not was:
+				_body_touching[key] = true
+				var now_ms := Time.get_ticks_msec()
+				# Повторное срабатывание для той же пары — не чаще, чем
+				# раз в BODY_REARM_MS. Выход из зоны не сбрасывает паузу:
+				# иначе дрожание на границе тонкой станции снова сыпало бы
+				# Touched каждый кадр.
+				if now_ms >= int(_body_next.get(key, 0)):
+					_body_next[key] = now_ms + BODY_REARM_MS
+					body_touched.emit(str(block_id), mover_id)
+			elif not inside and was:
+				_body_touching.erase(key)
+
+
+# Ключ пары (кто, блок) для словарей состояния. Длина первой части
+# исключает склейку: "ab"+"c" и "a"+"bc" дают разные ключи.
+func _pair_key(a: String, b: String) -> String:
+	return str(a.length()) + ":" + a + b
+
+
+# Точка внутри габарита блока (с запасом margin по каждой оси).
+# to_local() уже учитывает масштаб и поворот ноды.
+#
+# По вертикали запас намеренно большой: зона станции может быть низкой
+# платформой на полу, а точка корпуса поезда — на высоте ~1.8 м. Касание
+# для наземного транспорта определяется по XZ, высота лишь отсекает
+# зоны, висящие далеко над/под путями.
+const BODY_VERTICAL_MARGIN := 2.0
+
+func _point_in_block(p: Vector3, node: Node3D, margin: float) -> bool:
+	var mi := node as MeshInstance3D
+	if mi == null:
+		return false
+	var half: Vector3 = mi.get_aabb().size * 0.5
+	var local := mi.to_local(p)
+	return absf(local.x) <= half.x + margin \
+			and absf(local.y) <= half.y + margin + BODY_VERTICAL_MARGIN \
+			and absf(local.z) <= half.z + margin
 
 
 # Карта блоков для проверки касаний: block_id -> {"node": Node3D}.
@@ -183,14 +297,43 @@ func _block_node(block_id: String) -> Node3D:
 	return null
 
 
-# Игрок внутри габаритов блока (с небольшим запасом).
+# Игрок внутри габаритов блока. Игрок — не точка: position у Player — это
+# центр торса, а не ступни/макушка. Раньше для низкого блока (лава 1×1×1)
+# центр торса оказывался ВЫШЕ AABB, и касание никогда не срабатывало.
+# Теперь учитываем радиус тела и его высоту.
+const PLAYER_RADIUS := 0.35
+const PLAYER_HALF_HEIGHT := 0.9
+
 func _is_inside(p: Vector3, node: Node3D) -> bool:
 	var mi := node as MeshInstance3D
 	if mi == null:
 		return false
-	var half: Vector3 = mi.get_aabb().size * mi.scale * 0.5
-	var local := mi.to_local(p)
-	# Запас 0.15 м: игрок должен «касаться» объекта, а не точно войти внутрь.
-	return absf(local.x) <= half.x + 0.15 \
-		and absf(local.y) <= half.y + 0.15 \
-		and absf(local.z) <= half.z + 0.15
+	# to_local() УЖЕ учитывает масштаб и поворот ноды. Если ещё раз умножать
+	# полуразмер на mi.scale, у сжатого блока зона касания становится
+	# крошечной, а у растянутого — раздутой, из-за чего касание срабатывало
+	# только с одной стороны. Полуразмер берём в ЛОКАЛЬНЫХ координатах меша.
+	var half: Vector3 = mi.get_aabb().size * 0.5
+	# Игрок — не точка: проверяем несколько точек по высоте тела (ступни,
+	# пояс, грудь, голова). Так низкий блок (лава 1×1) ловится, даже если
+	# центр торса выше его AABB.
+	var samples := [
+		Vector3(0.0, -PLAYER_HALF_HEIGHT, 0.0),
+		Vector3(0.0, -PLAYER_HALF_HEIGHT * 0.5, 0.0),
+		Vector3.ZERO,
+		Vector3(0.0, PLAYER_HALF_HEIGHT * 0.5, 0.0),
+		Vector3(0.0, PLAYER_HALF_HEIGHT, 0.0),
+		# По бокам — чтобы касание не зависело от того, с какой стороны
+		# игрок подошёл к повёрнутому/масштабированному блоку.
+		Vector3(PLAYER_RADIUS, 0.0, 0.0),
+		Vector3(-PLAYER_RADIUS, 0.0, 0.0),
+		Vector3(0.0, 0.0, PLAYER_RADIUS),
+		Vector3(0.0, 0.0, -PLAYER_RADIUS),
+	]
+	for offset_v in samples:
+		var offset: Vector3 = offset_v
+		var local := mi.to_local(p + offset)
+		if absf(local.x) <= half.x + PLAYER_RADIUS \
+				and absf(local.y) <= half.y + PLAYER_HALF_HEIGHT \
+				and absf(local.z) <= half.z + PLAYER_RADIUS:
+			return true
+	return false

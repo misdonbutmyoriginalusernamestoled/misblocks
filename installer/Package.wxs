@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="MisBlocks"
+           Manufacturer="MisBlocks"
+           Version="0.7.55.0"
+           UpgradeCode="F7D7D3D2-1A8E-4B63-9E25-9D1D3B4A11A1"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of MisBlocks is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="MisBlocksIcon.ico" SourceFile="$(sys.SOURCEFILEDIR)MisBlocks.ico" />
+    <Property Id="ARPPRODUCTICON" Value="MisBlocksIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://misblocks.ru" />
+    <Property Id="ARPURLINFOABOUT" Value="https://misblocks.ru" />
+
+    <Feature Id="MainFeature" Title="MisBlocks" Level="1">
+      <Feature Id="EditorFeature" Title="MisBlocks Editor" Level="1">
+        <ComponentGroupRef Id="EditorComponents" />
+        <ComponentRef Id="StartMenuEditorShortcut" />
+        <ComponentRef Id="DesktopEditorShortcut" />
+      </Feature>
+      <Feature Id="ClientFeature" Title="MisBlocks Client" Level="1">
+        <ComponentGroupRef Id="ClientComponents" />
+        <ComponentRef Id="StartMenuClientShortcut" />
+      </Feature>
+    </Feature>
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="MisBlocks" />
+    </StandardDirectory>
+
+    <ui:WixUI Id="WixUI_FeatureTree" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(sys.SOURCEFILEDIR)License.rtf" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(sys.SOURCEFILEDIR)installer-banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(sys.SOURCEFILEDIR)installer-dialog.bmp" />
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="EditorComponents" Directory="INSTALLFOLDER">
+      <Component Id="EditorExe" Guid="*">
+        <File Id="MisBlocksExe" Source="$(var.PayloadDir)\MisBlocks.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="EditorConsoleExe" Guid="*">
+        <File Id="MisBlocksConsoleExe" Source="$(var.PayloadDir)\MisBlocks.console.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ClientComponents" Directory="INSTALLFOLDER">
+      <Component Id="ClientExe" Guid="*">
+        <File Id="MisBlocksClientExe" Source="$(var.PayloadDir)\MisBlocksClient.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ClientConsoleExe" Guid="*">
+        <File Id="MisBlocksClientConsoleExe" Source="$(var.PayloadDir)\MisBlocksClient.console.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppProgramMenuFolder" Name="MisBlocks" />
+    </StandardDirectory>
+    <DirectoryRef Id="AppProgramMenuFolder">
+      <Component Id="StartMenuEditorShortcut" Guid="*">
+        <Shortcut Id="StartMenuMisBlocksEditor" Name="MisBlocks Editor" Target="[INSTALLFOLDER]MisBlocks.exe" WorkingDirectory="INSTALLFOLDER" Icon="MisBlocksIcon.ico" />
+        <Shortcut Id="StartMenuMisBlocksSite" Name="MisBlocks Website" Target="[SystemFolder]cmd.exe" Arguments="/c start https://misblocks.ru" Icon="MisBlocksIcon.ico" />
+        <RemoveFolder Id="RemoveAppProgramMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\MisBlocks" Name="StartMenuEditor" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="StartMenuClientShortcut" Guid="*">
+        <Shortcut Id="StartMenuMisBlocksClient" Name="MisBlocks Client" Target="[INSTALLFOLDER]MisBlocksClient.exe" WorkingDirectory="INSTALLFOLDER" Icon="MisBlocksIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\MisBlocks" Name="StartMenuClient" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopEditorShortcut" Guid="*">
+        <Shortcut Id="DesktopMisBlocksEditor" Name="MisBlocks" Target="[INSTALLFOLDER]MisBlocks.exe" WorkingDirectory="INSTALLFOLDER" Icon="MisBlocksIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\MisBlocks" Name="DesktopEditor" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+  </Fragment>
+</Wix>

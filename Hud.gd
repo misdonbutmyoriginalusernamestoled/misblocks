@@ -7,6 +7,18 @@ extends CanvasLayer
 #   Host / Join) / Back to Editor.
 # Пока меню открыто: курсор освобождён, управление персонажем заблокировано
 # (через GameRoot.set_menu_open -> Player.set_input_enabled).
+#
+# Режим клиента (игровое приложение без редактора): ручные Host/Join и
+# «Back to Editor» не нужны — сеть поднята до входа в мир, а возврат ведёт
+# в главное меню клиента. Вместо них здесь чат и список игроков (attach_chat).
+
+# Чат и список игроков монтируются только в клиенте: в плейтесте из редактора
+# они не нужны, а лишние узлы в сцене — лишняя работа.
+const ChatPanelScript = preload("res://client/ChatPanel.gd")
+const PlayerListScript = preload("res://client/PlayerListPanel.gd")
+const GameMenuScript = preload("res://client/GameMenu.gd")
+const DevConsoleScript = preload("res://client/DevConsole.gd")
+const UiKit = preload("res://client/ClientUiKit.gd")
 
 var root = null
 var notice_label: Label
@@ -17,27 +29,41 @@ var ip_edit: LineEdit
 var port_edit: LineEdit
 var net_status: Label
 
+var client_mode := false
+var chat_panel = null
+var players_panel = null
+var _chat_badge: Panel = null
+var _chat_badge_label: Label = null
+# Игровое меню клиента (стиль сайта, выезжает сверху). В плейтесте из
+# редактора остаётся старый простое меню паузы.
+var game_menu = null
+var dev_console = null
+
 func setup(game_root):
 	root = game_root
+	client_mode = root != null and root.has_method("is_client_mode") \
+			and bool(root.is_client_mode())
 	_build_ui()
+	if client_mode:
+		# Старое меню в клиенте не показываем вовсе: его заменяет GameMenu.
+		if menu_panel != null:
+			menu_panel.visible = false
+			menu_panel.queue_free()
+			menu_panel = null
+		game_menu = GameMenuScript.new()
+		game_menu.name = "GameMenu"
+		add_child(game_menu)
+		game_menu.setup(self, root)
+	# Консоль разработчика.
+	dev_console = DevConsoleScript.new()
+	dev_console.name = "DevConsole"
+	add_child(dev_console)
+	dev_console.setup(self, root)
+	if root != null and root.has_method("register_dev_console"):
+		root.register_dev_console(dev_console)
 
 func _build_ui():
-	# Подсказка управления (слева внизу)
-	var hint = Label.new()
-	hint.anchor_left = 0.0
-	hint.anchor_top = 1.0
-	hint.anchor_right = 0.0
-	hint.anchor_bottom = 1.0
-	hint.offset_left = 10
-	hint.offset_top = -62
-	hint.offset_right = 600
-	hint.offset_bottom = -36
-	hint.text = "WASD — move   SPACE — jump   Mouse — look   Esc — menu"
-	hint.add_theme_font_size_override("font_size", 12)
-	hint.add_theme_color_override("font_color", Color(0.85, 0.85, 0.85))
-	add_child(hint)
-
-	# Уведомления (ниже подсказки)
+	# Уведомления
 	notice_label = Label.new()
 	notice_label.anchor_left = 0.0
 	notice_label.anchor_top = 1.0
@@ -49,9 +75,11 @@ func _build_ui():
 	notice_label.offset_bottom = -10
 	notice_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 	notice_label.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
-	notice_label.add_theme_font_size_override("font_size", 13)
-	notice_label.add_theme_color_override("font_color", Color(1, 1, 0.85))
+	UiKit.style_overlay_label(notice_label, 13, Color(1, 0.96, 0.78))
 	add_child(notice_label)
+
+	if client_mode:
+		_build_top_bar()
 
 	# Меню паузы по центру экрана
 	menu_panel = PanelContainer.new()
@@ -72,7 +100,7 @@ func _build_ui():
 	menu_panel.add_child(vbox)
 
 	var title = Label.new()
-	title.text = "Mis Blocks — Play"
+	title.text = "MisBlocks" if client_mode else "Mis Blocks — Play"
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	title.add_theme_font_size_override("font_size", 16)
 	title.add_theme_color_override("font_color", Color(1, 1, 1))
@@ -158,20 +186,171 @@ func _build_ui():
 	net_status.add_theme_color_override("font_color", Color(0.7, 0.7, 0.7))
 	vbox.add_child(net_status)
 
-	# ===== Back =====
+	# В клиенте сеть уже поднята до входа в мир: ручные Host/Join и ник из
+	# поля только запутали бы игрока, а статус соединения виден в чате.
+	if client_mode:
+		for control in [sep, net_title, nick_edit, ip_row, net_row, net_status]:
+			(control as Control).visible = false
+
+	# ===== Back / Quit =====
 	var back_btn = Button.new()
-	back_btn.text = "Back to Editor"
+	back_btn.text = "Leave Server" if client_mode else "Back to Editor"
 	back_btn.pressed.connect(_on_back_pressed)
 	_style_button(back_btn)
 	vbox.add_child(back_btn)
 
-func _unhandled_input(event):
-	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
-		toggle_menu(not menu_panel.visible)
+	if client_mode:
+		var quit_btn = Button.new()
+		quit_btn.text = "Quit Game"
+		quit_btn.pressed.connect(_on_quit_pressed)
+		_style_button(quit_btn)
+		vbox.add_child(quit_btn)
+
+	_build_health_label()
+
+	# ===== Respawn (в обычном меню паузы) =====
+	# Отдельного экрана смерти нет: кнопка видна в меню только когда
+	# персонаж мёртв, и перерождает его на точке появления.
+	respawn_btn = Button.new()
+	respawn_btn.text = "Respawn"
+	respawn_btn.pressed.connect(_on_respawn_pressed)
+	_style_button(respawn_btn)
+	vbox.add_child(respawn_btn)
+
+
+# ==================== ЗДОРОВЬЕ ====================
+# Маленькая строка HP слева внизу. Показывается только когда здоровье
+# меньше максимума (после падения), чтобы не засорять экран.
+var health_label: Label = null
+
+func _build_health_label() -> void:
+	health_label = Label.new()
+	health_label.anchor_left = 0.0
+	health_label.anchor_top = 1.0
+	health_label.anchor_right = 0.0
+	health_label.anchor_bottom = 1.0
+	health_label.offset_left = 10
+	health_label.offset_top = -60
+	health_label.offset_right = 320
+	health_label.offset_bottom = -38
+	health_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	UiKit.style_overlay_label(health_label, 14, Color(0.95, 0.55, 0.5))
+	health_label.add_theme_constant_override("outline_size", 5)
+	health_label.visible = false
+	add_child(health_label)
+
+
+func _on_health_changed(value: float, max_value: float) -> void:
+	if health_label == null:
+		return
+	var v := int(round(value))
+	var m := int(round(max_value))
+	if v >= m:
+		health_label.visible = false
+		return
+	health_label.visible = true
+	health_label.text = "HP " + str(v) + " / " + str(m)
+
+
+# ==================== СМЕРТЬ / RESPAWN ====================
+# Отдельного экрана смерти нет. Кнопка Respawn живёт в обычном меню
+# паузы и доступна ВСЕГДА: по нажатию персонаж умирает и возрождается
+# на точке появления (полный сброс позиции/здоровья/модели).
+var respawn_btn: Button = null
+
+
+func _local_player():
+	return root.get("player") if root != null else null
+
+
+func respawn_player() -> void:
+	var player = _local_player()
+	if player != null and is_instance_valid(player):
+		if player.has_method("die_and_respawn"):
+			player.die_and_respawn()
+		elif player.has_method("respawn"):
+			player.respawn()
+	# Меню закрываем сразу — игрок возвращается в игру.
+	toggle_menu(false)
+
+
+func _on_respawn_pressed() -> void:
+	respawn_player()
+
+
+# Вызывается GameRoot при смерти. Меню НЕ открываем: персонаж возрождается
+# автоматически через Player.AUTO_RESPAWN_DELAY. Игрок может открыть меню
+# сам (Esc) и нажать Respawn раньше — это отменит авто-таймер.
+func on_player_died() -> void:
+	pass
+
+
+func on_player_respawned() -> void:
+	pass
+
+
+# Esc обрабатываем в _input, а не в _unhandled_input: если фокус оказался на
+# кнопке/поле меню, Control мог поглотить событие, меню оставалось открытым,
+# а управление персонажем — заблокированным («паралич» после Esc).
+func _input(event):
+	if not (event is InputEventKey) or not event.pressed or event.echo:
+		return
+	var key := event as InputEventKey
+	if key.keycode != KEY_ESCAPE and key.physical_keycode != KEY_ESCAPE:
+		return
+	if dev_console != null and dev_console.is_open():
+		dev_console.close()
 		get_viewport().set_input_as_handled()
+		return
+	# Esc при открытом поле чата закрывает только чат: иначе игрок, начавший
+	# печатать, попадал бы в меню паузы с недописанным сообщением.
+	if chat_panel != null and chat_panel.is_input_open():
+		chat_panel.close_input()
+		get_viewport().set_input_as_handled()
+		return
+	# Esc, когда ввод закрыт, но история на экране — убрать чат сразу, не
+	# дожидаясь автоскрытия через 10 секунд.
+	if chat_panel != null and chat_panel.is_history_visible():
+		chat_panel.hide_history()
+		get_viewport().set_input_as_handled()
+		return
+	toggle_menu(not is_menu_open())
+	get_viewport().set_input_as_handled()
+
+
+func _unhandled_input(event):
+	if not (event is InputEventKey) or not event.pressed or event.echo:
+		return
+	# Консоль разработчика (` / ~). Пока открыта — она сама ест Esc/`.
+	if event.keycode == KEY_QUOTELEFT or event.physical_keycode == KEY_QUOTELEFT:
+		if dev_console != null and dev_console.has_method("toggle") and not is_menu_open():
+			if chat_panel != null and chat_panel.is_input_open():
+				chat_panel.close_input_silent()
+			dev_console.toggle()
+			get_viewport().set_input_as_handled()
+		return
+	# Tab — плавно скрыть/показать список игроков (как меню, только вправо).
+	if event.keycode == KEY_TAB:
+		if players_panel != null and players_panel.has_method("toggle"):
+			players_panel.toggle()
+			get_viewport().set_input_as_handled()
+			return
 
 func toggle_menu(open: bool):
-	menu_panel.visible = open
+	if open and chat_panel != null:
+		# Меню забирает управление себе: поле чата закрываем, не разблокируя
+		# персонажа — это сделает set_menu_open ниже.
+		chat_panel.close_input_silent()
+	if open and dev_console != null and dev_console.is_open():
+		dev_console.close()
+	if client_mode:
+		if game_menu != null:
+			if open:
+				game_menu.open()
+			else:
+				game_menu.close()
+	elif menu_panel != null:
+		menu_panel.visible = open
 	if root and root.has_method("set_menu_open"):
 		root.set_menu_open(open)
 	if open:
@@ -179,9 +358,129 @@ func toggle_menu(open: bool):
 	# Закрывая меню, мышь НЕ захватываем автоматически: захват произойдёт
 	# по клику ЛКМ в мире (обработка в Player.gd).
 
+func is_menu_open() -> bool:
+	if client_mode:
+		return game_menu != null and game_menu.is_open()
+	return menu_panel != null and menu_panel.visible
+
+# Блокировка персонажа на время ввода в чат (ходьба на WASD и обзор мышью).
+func block_player_input(blocked: bool) -> void:
+	if root and root.has_method("set_menu_open"):
+		root.set_menu_open(blocked)
+
+# Верхняя панель клиента: кнопки «Chat» и «Menu» — мышь для них не нужна,
+# но так игрок видит, что чат и меню вообще есть (клавиши T/Esc неочевидны).
+func _build_top_bar() -> void:
+	# Плашки под кнопками больше нет: она читалась как лишняя тёмная
+	# «рамка» поверх мира. Кнопки сами имеют полупрозрачный фон.
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	row.anchor_left = 0.0
+	row.anchor_top = 0.0
+	row.anchor_right = 0.0
+	row.anchor_bottom = 0.0
+	row.offset_left = 10
+	row.offset_top = 10
+	row.offset_right = 260
+	row.offset_bottom = 40
+	add_child(row)
+
+	var chat_btn := Button.new()
+	chat_btn.text = "💬 Chat (T)"
+	chat_btn.pressed.connect(_on_top_chat)
+	_style_button(chat_btn, true)
+	row.add_child(chat_btn)
+
+	# Красный кружок с числом непрочитанных: висит на углу кнопки чата.
+	_chat_badge = Panel.new()
+	_chat_badge.anchor_left = 1.0
+	_chat_badge.anchor_right = 1.0
+	_chat_badge.anchor_top = 0.0
+	_chat_badge.anchor_bottom = 0.0
+	_chat_badge.offset_left = -12
+	_chat_badge.offset_right = 8
+	_chat_badge.offset_top = -8
+	_chat_badge.offset_bottom = 10
+	_chat_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var badge_style := StyleBoxFlat.new()
+	badge_style.bg_color = Color(0.83, 0.18, 0.18)
+	badge_style.set_corner_radius_all(10)
+	badge_style.border_color = Color(1, 1, 1, 0.85)
+	badge_style.set_border_width_all(1)
+	_chat_badge.add_theme_stylebox_override("panel", badge_style)
+	_chat_badge.visible = false
+	chat_btn.add_child(_chat_badge)
+
+	_chat_badge_label = Label.new()
+	_chat_badge_label.text = ""
+	_chat_badge_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_chat_badge_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_chat_badge_label.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_chat_badge_label.add_theme_font_size_override("font_size", 10)
+	_chat_badge_label.add_theme_color_override("font_color", Color(1, 1, 1))
+	_chat_badge_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_chat_badge.add_child(_chat_badge_label)
+
+	var menu_btn := Button.new()
+	menu_btn.text = "☰ Menu (Esc)"
+	menu_btn.pressed.connect(_on_top_menu)
+	_style_button(menu_btn, true)
+	row.add_child(menu_btn)
+
+func _on_top_chat() -> void:
+	if chat_panel == null:
+		return
+	# Кнопка-переключатель: скрытый чат открывает ввод, открытый — прячет.
+	if chat_panel.is_input_open() or chat_panel.is_history_visible():
+		chat_panel.toggle()
+	else:
+		chat_panel.open_input()
+
+# Непрочитанные сообщения: красный кружок с числом на кнопке чата.
+func _on_chat_unread(count: int) -> void:
+	if _chat_badge == null or _chat_badge_label == null:
+		return
+	_chat_badge.visible = count > 0
+	_chat_badge_label.text = str(count) if count < 10 else "9+"
+
+func _on_top_menu() -> void:
+	toggle_menu(true)
+func attach_chat(chat_service) -> void:
+	if chat_panel == null:
+		chat_panel = ChatPanelScript.new()
+		chat_panel.name = "ChatPanel"
+		add_child(chat_panel)
+		chat_panel.setup(self, chat_service)
+	if players_panel == null:
+		players_panel = PlayerListScript.new()
+		players_panel.name = "PlayersPanel"
+		add_child(players_panel)
+		players_panel.setup()
+	if not chat_service.line_added.is_connected(chat_panel.add_line):
+		chat_service.line_added.connect(chat_panel.add_line)
+	if not chat_service.roster_changed.is_connected(players_panel.set_players):
+		chat_service.roster_changed.connect(players_panel.set_players)
+	if not chat_service.clear_requested.is_connected(chat_panel.clear):
+		chat_service.clear_requested.connect(chat_panel.clear)
+	if not chat_panel.unread_changed.is_connected(_on_chat_unread):
+		chat_panel.unread_changed.connect(_on_chat_unread)
+	# Состав сервера мог быть опубликован ДО подключения панели (локальный
+	# список в setup), поэтому подкладываем текущее состояние руками.
+	if players_panel != null and chat_service.players is Array:
+		players_panel.set_players(chat_service.players, int(chat_service.max_players))
+	# Меню должно рисоваться поверх чата и списка игроков.
+	if game_menu != null:
+		game_menu.move_to_front()
+	if dev_console != null:
+		dev_console.move_to_front()
+
 func set_player(player):
-	# Пока не нужен, но может пригодиться для HUD-информации об игроке
-	pass
+	# HUD-информация о здоровье: обновляем строку HP при уроне/респавне.
+	if player != null and is_instance_valid(player) and player.has_signal("health_changed"):
+		var cb := Callable(self, "_on_health_changed")
+		if not player.health_changed.is_connected(cb):
+			player.health_changed.connect(cb)
+		_on_health_changed(float(player.health), float(player.max_health))
 
 func set_net_status(text: String):
 	if net_status:
@@ -215,8 +514,18 @@ func _on_join_pressed():
 	toggle_menu(false)
 
 func _on_back_pressed():
+	if client_mode:
+		if chat_panel != null:
+			chat_panel.close_input_silent()
+		if root and root.has_method("leave_to_menu"):
+			root.leave_to_menu()
+		return
 	if root and root.has_method("back_to_editor"):
 		root.back_to_editor()
+
+func _on_quit_pressed():
+	NetworkManager.stop()
+	get_tree().quit()
 
 func _sanitize_nick(text: String) -> String:
 	var nick := text.strip_edges()
@@ -232,13 +541,25 @@ func _parse_port(text: String) -> int:
 
 # ---------------------------------------------------------------- style
 
-func _style_button(btn: Button):
+func _style_button(btn: Button, borderless := false):
 	btn.custom_minimum_size = Vector2(0, 32)
-	btn.add_theme_stylebox_override("normal", Stylesheet.button_normal())
-	btn.add_theme_stylebox_override("hover", Stylesheet.button_hover())
-	btn.add_theme_stylebox_override("pressed", Stylesheet.button_pressed())
-	btn.add_theme_stylebox_override("focus", Stylesheet.button_normal())
+	var normal_style := Stylesheet.button_normal()
+	var hover_style := Stylesheet.button_hover()
+	var pressed_style := Stylesheet.button_pressed()
+	# Кнопки HUD (Chat/Menu) рисуются поверх мира: рамка по периметру
+	# выглядит как лишняя «коробка», особенно на светлом небе. Убираем
+	# только рамку, фон и поведение при наведении остаются.
+	if borderless:
+		for style in [normal_style, hover_style, pressed_style]:
+			(style as StyleBoxFlat).set_border_width_all(0)
+	btn.add_theme_stylebox_override("normal", normal_style)
+	btn.add_theme_stylebox_override("hover", hover_style)
+	btn.add_theme_stylebox_override("pressed", pressed_style)
+	btn.add_theme_stylebox_override("focus", normal_style)
 	btn.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
+	btn.add_theme_color_override("font_hover_color", Stylesheet.BUTTON_TEXT_HOVER)
+	btn.add_theme_color_override("font_pressed_color", Stylesheet.BUTTON_TEXT_HOVER)
+	btn.add_theme_font_size_override("font_size", 12)
 
 func show_notice(text: String):
 	if notice_label:

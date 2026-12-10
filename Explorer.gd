@@ -57,9 +57,8 @@ func _rebuild_tree():
 			if block.has_meta("name"):
 				block_name = block.get_meta("name")
 			
-			# Показываем ID и позицию
-			var pos = block.position
-			block_item.set_text(0, str(block_name) + " [" + str(pos.x) + ", " + str(pos.y) + ", " + str(pos.z) + "]")
+			# Имя блока без координат: позиция есть в Properties.
+			block_item.set_text(0, str(block_name))
 			block_item.set_meta("type", "block")
 			block_item.set_meta("block_id", block_id)
 			block_item.set_meta("block_ref", block)

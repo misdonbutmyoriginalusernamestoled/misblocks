@@ -199,8 +199,47 @@ m = script.parent.material            -- "Plastic" / "Concrete" / "Metal" / ...
 script.parent.material = "Concrete"   -- сменить материал (цвет не трогает)
 ```
 
+### `GetChildren()` — обход дерева
+
+У блоков, моделей, групп, компонентов и скриптов есть Roblox-подобный обход
+дерева. `GetChildren()` возвращает таблицу **прямых детей** (1..n), поэтому её
+удобно перебирать через `ipairs`:
+
+```lua
+local children = script.parent:GetChildren()
+output.print("детей: " .. #children)
+
+for i, child in ipairs(children) do
+    output.print(i .. ": " .. child.Name .. " [" .. child.ClassName .. "]")
+end
+
+-- только прямые дети; для всего поддерева:
+for i, child in ipairs(script.parent:GetDescendants()) do
+    output.print(child:GetFullName())
+end
+
+-- поиск по имени / классу (второй аргумент — рекурсивно)
+local part = script.parent:FindFirstChild("Door", true)
+local light = script.parent:FindFirstChildOfClass("Light", true)
+
+if part and part:IsA("Block") then
+    output.print("нашли блок " .. part.Name)
+end
+```
+
+Доступны и snake_case-алиасы: `get_children()`, `get_descendants()`,
+`find_first_child()`, `find_first_child_of_class()`. Свойства `Name`,
+`ClassName` и `parent` работают и через точку, и через двоеточие для методов.
+`parent` возвращает объект-родителя (блок или Model/Folder), а не его Id,
+поэтому `script.parent.parent:FindFirstChild("Engine")` работает как в Roblox.
+У Model/Folder нет свойства `pos`: позицию берите у блока (например, у
+`Engine` или `PrimaryPart`).
+`GetChildren()` не ходит вглубь: вложенные дети видны только у своего
+родителя или через `GetDescendants()`.
+
 Материалы: базовые с текстурами — `Plastic`, `Concrete`, `Bricks`, `Wood`,
-`Grass`, `Wool`; без текстур — `Glass`, `Neon`. Текстуры лежат в
+`Grass`, `Wool`, `Granite`, `Dried Mud`, `Platform Edge Line`;
+без текстур — `Glass`, `Neon`. Текстуры лежат в
 [`textures/`](../textures/) (простые, самодельные).
 
 Текстуры проецируются триангулярно в **мировых координатах** с единым тайлом
@@ -277,12 +316,34 @@ end
 
 ---
 
-## 5. Компоненты объекта (Sound / TextLabel / ClickDetector)
+## 5. Компоненты объекта
 
-Компоненты создаются как дети блока: **Other-кнопка** («+») или контекстное
-меню Explorer → **Add Element → Sound / TextLabel / ClickDetector**. Компонент
-обязан иметь родителя (блок или модель) — как Light. Настройки меняются в
-панели свойств и из скрипта.
+Компоненты создаются как дети блока или модели: **Add Element** в тулбаре,
+ПКМ в Explorer или во вьюпорте → **Add Element → Light / Sound / TextLabel /
+ClickDetector / TouchDetector / Decal / PhysicsMove / Weld / Value**.
+Компонент обязан иметь
+родителя; прикрепить его к другому компоненту нельзя. Настройки меняются в
+панели свойств и из скрипта, а полное описание каждого элемента — в
+[документации редактора](editor.md), раздел «Элементы мира».
+
+### Light
+
+Свет прикрепляется к блоку или модели. В панели: **Type** (`Point`/`Spot`),
+**Range** (0.5..200 м), **Brightness** (0..10), **Color**, **Angle**
+(1..89° для Spot), **Facing** (Top/Bottom/Front/Back/Left/Right),
+**Rot X / Rot Y** (наклон и доворот луча). У Point поля угла и направления
+скрыты. Из скрипта (`script.parent.light`):
+
+```lua
+script.parent.light.type = "Spot"
+script.parent.light.range = 25
+script.parent.light.brightness = 3
+script.parent.light.color = "#ffcc00"
+script.parent.light.angle = 45
+script.parent.light.facing = "Front"
+script.parent.light.rotx = -15
+script.parent.light.roty = 10
+```
 
 ### Sound
 
@@ -307,10 +368,13 @@ isc = script.parent.sound.playing    -- играет ли сейчас
 
 ### TextLabel
 
-Объёмная подпись у грани блока (billboard — всегда повёрнута к камере).
-В панели: **Text**, **Face** (к какой стороне: Top/Bottom/Front/Back/Left/
-Right), **Font** (Default/Mono), **Color**, **Font Size**, **Bold/Italic**,
-**Offset** (отступ), **Visible**.
+Объёмная подпись, приклеенная к грани блока или модели. Это не billboard:
+текст поворачивается вместе с родителем. В панели: **Text**, **Face**
+(Top/Bottom/Front/Back/Left/Right), **Color**, **Font** (Default/Mono/
+Serif/Handwritten/Arial), **Font Size** (8..512), **Bold**, **Align**,
+**Stretch**, **AutoScale**, **Border**, **Border Color**, **Offset**,
+**Rotation** и **Visible**. Align, Stretch, AutoScale, Border, Border Color и
+Rotation меняются только в панели.
 
 Из скрипта (`script.parent.textlabel`):
 
@@ -373,6 +437,34 @@ end
 дополнительными фреймами — обработчики вызываются, даже когда главный поток
 спит на `wait()` или уже завершился.
 
+### Touched — касание движущегося объекта
+
+`OnTouch` и `PlayerTouch` срабатывают, только когда блока касается **игрок**.
+Чтобы движущийся объект (поезд, машина с `PhysicsMove`) узнал, **чего он
+коснулся**, есть событие `Touched(target)`:
+
+- скрипт должен быть привязан к тому же блоку или модели, что и `PhysicsMove`
+  (например, к `TrainController` рядом с `Engine`);
+- зона-цель — блок с `TouchDetector` (или `ClickDetector`), либо блок со
+  своим скриптом;
+- `target` — объект блока, которого коснулись: у него есть `Name`, `pos`,
+  `size` и дочерние элементы (`target:FindFirstChild("Dest")` и т.п.);
+- событие приходит на вход в зону и не чаще одного раза в 2 секунды для
+  той же пары «тело — зона». Чтобы оно сработало снова, тело должно выйти
+  из зоны и войти опять.
+
+```lua
+-- Скрипт на поезде (рядом с PhysicsMove)
+function Touched(target)
+    if target.Name ~= "StationStop" then
+        return
+    end
+    local dest = target:FindFirstChild("Dest")
+    local doorLeft = target:FindFirstChild("DoorLeft")
+    output.print("Станция: " .. (dest and dest.value or "?"))
+end
+```
+
 Пример — «кнопка»: блок с ClickDetector, звуком и подписью, меняющейся при
 нажатии:
 
@@ -395,6 +487,63 @@ while true do
     wait(0.2)
 end
 ```
+
+### PhysicsMove
+
+Постоянная сила, тянущая блок или все блоки модели. В редакторе компонент
+ничего не делает — физика включается в игре, а блоки автоматически теряют
+Anchored. В панели: **Look X/Y/Z** (направление), **Force** (Ньютоны),
+**Speed** (предел скорости, 0 = без предела), **Enabled**.
+
+```lua
+script.parent.physicsmove.lookvector = {x = 0, y = 1, z = 0}
+script.parent.physicsmove.force = 80
+script.parent.physicsmove.speed = 12
+script.parent.physicsmove.enabled = true
+```
+
+Отрицательный `force` — это торможение/реверс (тяга против направления).
+Чтение `physicsmove.speed` возвращает **текущую** скорость вдоль направления,
+а запись задаёт предел скорости; предел отдельно доступен как `maxspeed`:
+
+```lua
+script.parent.physicsmove.force = -2600        -- тормозим
+if script.parent.physicsmove.speed < 1 then     -- поезд встал
+    script.parent.physicsmove.enabled = false
+end
+```
+
+### Weld
+
+Жёстко склеивает два блока/модели в одну физическую сборку. В редакторе тоже
+не работает — только в игре. **C0 (attach to)** — опорный объект,
+**C1 (attached)** — привариваемый; кнопки Pick выбирают их кликом. Если
+указана Model, в сборку входят все её блоки.
+
+```lua
+script.parent.weld.c0 = "12_0"
+script.parent.weld.c1 = "12_1"
+```
+
+### Value
+
+Пользовательское значение у родителя, без геометрии и физики. **Type** —
+`Bool` / `Int` / `String`, **Value** — само значение. Удобно для счётчиков,
+флагов и настроек. Из скрипта:
+
+```lua
+script.parent.value.type = "Int"
+script.parent.value.value = 10
+local n = script.parent.value.value
+script.parent.value.value = n + 1
+```
+
+### Decal
+
+Картинка на грани блока из библиотеки MisCreate. В панели: **AssetID**
+(`astid:900002`), **Face**, **Size**, **Transparency**, **Visible**. Пока
+AssetID пуст, видна полупрозрачная заглушка. Отдельного скриптового API у
+Decal сейчас нет — настраивайте его в панели свойств.
 
 ---
 

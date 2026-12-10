@@ -17,6 +17,8 @@ extends CharacterBody3D
 
 const AvatarRigScript = preload("res://AvatarRig.gd")
 const Materials = preload("res://Materials.gd")
+# Пользовательские настройки камеры (чувствительность и инверсия осей).
+const SettingsScript = preload("res://Settings.gd")
 # Сиденье: геометрия посадки (высота, толщина площадки)
 const SeatBlock = preload("res://SeatBlock.gd")
 
@@ -44,6 +46,9 @@ const ZOOM_STEP := 0.8         # шаг колеса
 const ZOOM_DEFAULT := 4.2      # стартовая дистанция
 # Ближе этого значения камера считается «в голове» — первое лицо
 const ZOOM_FIRST_PERSON := 0.6
+# Скорость АНИМИРОВАННОГО зума: камера не прыгает на новую дистанцию, а
+# плавно догоняет цель (колесо/V). Больше — быстрее.
+const ZOOM_ANIM_RATE := 14.0
 # ПРЕДЕЛ ОБЛЁТА больше не нужен: облёт полный (360°), а от «упора в лицо»
 # защищает рост дистанции — см. _orbit_distance_factor.
 # Насколько камера отходит дальше на противоположной стороне (180°):
@@ -58,6 +63,11 @@ const BODY_TURN_SPEED := 14.0
 # 0.6, и игрок «взбирался» на полуметровые блоки как по лестнице.
 const STEP_MAX := 0.4
 const STEP_REACH := 0.4        # насколько далеко вперёд щупаем
+# СИЛА ТОЛКАНИЯ. CharacterBody3D сам по себе не двигает RigidBody3D: игрок
+# упирается в свободный блок и останавливается. Прикладываем горизонтальную
+# силу к телу, в которое упёрлись. Масса блока = его объём, поэтому маленький
+# блок легко катится, а большая плита или тяжёлая сварка двигаются медленно.
+const PUSH_FORCE := 20.0
 # ПОРОГ АНИМАЦИИ ПАДЕНИЯ: пока тело пролетело меньше этого, поза падения
 # не включается — играет обычная стойка/ходьба. Иначе сход со ступеньки
 # или бордюра выглядел как падение с высоты.
@@ -86,10 +96,43 @@ var _eye_base := 0.0
 var camera: Camera3D
 var rig: AvatarRig = null
 
+# ==================== ЗДОРОВЬЕ И СМЕРТЬ ====================
+# Возможность умереть: здоровье, урон и смерть с разлётом частей тела.
+# Смерть наступает от большого падения, падения в пустоту или от
+# take_damage()/kill() (например, из скрипта или опасного блока).
+signal died
+signal respawned
+
+# Dev console modes
+var noclip := false
+var flying := false
+
+# Через сколько секунд после смерти персонаж возрождается сам.
+const AUTO_RESPAWN_DELAY := 3.0
+# Поколение смерти: респавн отменяет отложенный автовозврат.
+var _death_gen := 0
+signal health_changed(health: float, max_health: float)
+
+const MAX_HEALTH := 100.0
+# Упал ниже этой высоты — «пустота», страховка от бесконечного падения.
+const VOID_KILL_Y := -60.0
+const MAX_FALL_SPEED := 30.0
+
+var health := MAX_HEALTH
+var max_health := MAX_HEALTH
+var is_dead := false
+var _spawn_position := Vector3.ZERO
+# Облик, чтобы вернуть его после респавна (риг пересобирается).
+var _appearance_cache: Dictionary = {}
+# Физические обломки после смерти (освобождаются через несколько секунд).
+var _death_parts: Array = []
+
 var input_enabled := true
 # Дистанция камеры, задаваемая колесом мыши. Заменяет переключение вида:
 # на минимуме камера в голове (первое лицо), на максимуме — обзор со стороны.
 var cam_zoom := ZOOM_DEFAULT
+# Цель анимации зума (колесо/V меняет её, cam_zoom плавно догоняет).
+var zoom_target := ZOOM_DEFAULT
 var look_pitch := 0.0          # накопленный наклон взгляда (рад)
 # LOCK-РЕЖИМ: мышь свободна, камера вращается только при удержании ПКМ.
 # Включается клавишей L или set_lock_mode() из UI.
@@ -101,6 +144,34 @@ var lock_mode := false
 var orbit_yaw := 0.0
 # body_yaw — куда повёрнуто ТЕЛО (меняется только в lock-режиме).
 var body_yaw := 0.0
+
+# --- мобильное управление ---
+# Virtual joystick and touch buttons write here; keyboard/mouse still work.
+# touch_move is local input (-1..1, forward = -y). touch_look is accumulated
+# look delta in pixels and is consumed at the start of the physics frame.
+var touch_move := Vector2.ZERO
+var touch_look := Vector2.ZERO
+var touch_jump := false
+var touch_down := false
+var touch_sprint := false
+
+func set_touch_move(value: Vector2) -> void:
+	touch_move = value.limit_length(1.0)
+
+func set_touch_jump(pressed: bool) -> void:
+	touch_jump = pressed
+
+func set_touch_down(pressed: bool) -> void:
+	touch_down = pressed
+
+func set_touch_sprint(pressed: bool) -> void:
+	touch_sprint = pressed
+
+func add_touch_look(relative: Vector2) -> void:
+	touch_look += relative
+
+func zoom_by(amount: float) -> void:
+	zoom_target = clampf(zoom_target + amount, ZOOM_FIRST_PERSON, ZOOM_MAX)
 
 # Модель игрока: массив блоков в формате .mbproj
 var _model_blocks: Array = []
@@ -117,11 +188,17 @@ const PLAYER_MODEL_PATH := "res://Player.mbproj"
 var _seat_node: MeshInstance3D = null
 # Точка посадки (мировые координаты центра игрока)
 var _seat_anchor := Vector3.ZERO
+# Та же точка, но В ЛОКАЛЬНЫХ координатах сиденья. Пересчитывается каждый
+# физический кадр из текущего трансформа сиденья, поэтому на движущемся
+# объекте (поезд, платформа, лифт) игрок едет вместе с ним, а не остаётся
+# висеть в воздухе там, где сел.
+var _seat_local := Vector3.ZERO
 
 
 func _ready():
 	collision_layer = 2
 	collision_mask = 1             # только блоки/земля мира
+	_spawn_position = global_position
 	_build_rig()
 	_build_collision()
 	_build_camera()
@@ -184,6 +261,9 @@ func sit_on(seat: MeshInstance3D) -> void:
 	)
 	global_position = _seat_anchor
 	velocity = Vector3.ZERO
+	# Запоминаем точку посадки в системе координат СИДЕНЬЯ: дальше каждый
+	# кадр она берётся из живого трансформа сиденья (см. _follow_seat).
+	_seat_local = seat.global_transform.affine_inverse() * _seat_anchor
 
 	# ПОВОРОТ И НАКЛОН — ОТ СИДЕНЬЯ.
 	#
@@ -226,8 +306,33 @@ func sit_on(seat: MeshInstance3D) -> void:
 func stand_up() -> void:
 	if _seat_node == null:
 		return
+	# Скорость движущегося сиденья передаём игроку: иначе, встав с поезда на
+	# ходу, персонаж мгновенно останавливается относительно земли и его
+	# «сдувает» назад. Так он хотя бы сходит по инерции.
+	if _seat_node.has_meta("physics_body"):
+		var seat_body = _seat_node.get_meta("physics_body")
+		if seat_body is RigidBody3D and is_instance_valid(seat_body):
+			velocity = (seat_body as RigidBody3D).linear_velocity
 	# Запоминаем, с какого сиденья встали: пока игрок над ним, не садимся.
 	_cleared_seat = _seat_node
+	# ВЫХОДИМ ИЗ ГАБАРИТА СИДЕНЬЯ.
+	#
+	# В позе сидения центр тела стоит на уровне таза (seat_top + 0.32).
+	# Если просто снять позу, капсула/ноги остаются ВНУТРИ объёма площадки —
+	# персонаж «застревает в сиденье». Поднимать вверх нельзя: в вагоне
+	# низкий потолок. Поэтому шагаем вперёд — туда, куда были направлены
+	# ноги при сидении (локальная +Z сиденья).
+	var seat_xf: Transform3D = _seat_node.global_transform
+	var fwd: Vector3 = seat_xf.basis * Vector3(0, 0, 1)
+	fwd.y = 0.0
+	if fwd.length_squared() < 0.000001:
+		fwd = Vector3(0, 0, 1)
+	fwd = fwd.normalized()
+	var seat_aabb: AABB = _seat_node.get_aabb()
+	var seat_sc: Vector3 = seat_xf.basis.get_scale()
+	var seat_half_depth: float = seat_aabb.size.z * absf(seat_sc.z) * 0.5
+	var body_r := maxf(_torso_width() * 0.5, 0.2)
+	global_position += fwd * (seat_half_depth + body_r + 0.12)
 	_seat_node = null
 	_no_sit_timer = NO_SIT_AFTER_STAND
 	if rig != null:
@@ -239,6 +344,29 @@ func stand_up() -> void:
 
 func is_sitting() -> bool:
 	return _seat_node != null
+
+
+# Держит игрока на сиденье, которое может ДВИГАТЬСЯ.
+#
+# Раньше позиция посадки считалась один раз в sit_on() и дальше каждый кадр
+# присваивалась как константа. На неподвижном стуле это работало, но на
+# поезде/платформе сиденье уезжало, а игрок оставался на месте.
+#
+# Теперь хранится ЛОКАЛЬНЫЙ якорь (_seat_local), и мировая точка каждый кадр
+# берётся из текущего global_transform сиденья. Поворот и наклон тоже
+# обновляются — на повороте состава игрок поворачивается вместе с вагоном.
+func _follow_seat() -> void:
+	if _seat_node == null or not is_instance_valid(_seat_node):
+		# Сиденье удалили/развалили — аккуратно встаём, а не висим в воздухе.
+		stand_up()
+		return
+	var xf: Transform3D = _seat_node.global_transform
+	global_position = xf * _seat_local
+	_seat_anchor = global_position
+	var b: Basis = xf.basis
+	var e := b.get_euler()
+	rotation = Vector3(e.x, atan2(b.z.x, b.z.z), e.z)
+	body_yaw = rotation.y
 
 
 # АВТОМАТИЧЕСКАЯ ПОСАДКА.
@@ -268,7 +396,7 @@ func _try_auto_sit() -> void:
 	# ПРОБЕЛ НЕ САДИТ: он нужен для прыжка и для того, чтобы ВСТАТЬ.
 	# Если зажать пробел и проехать по сиденью, персонаж не должен на него
 	# «прилипать» — прыжок важнее.
-	if input_enabled and Input.is_physical_key_pressed(KEY_SPACE):
+	if input_enabled and (Input.is_physical_key_pressed(KEY_SPACE) or touch_jump):
 		return
 	# Садимся только когда стоим на земле — в прыжке через сиденье
 	# персонаж не должен «прилипать» к нему.
@@ -431,18 +559,23 @@ static func _fallback_model_static() -> Array:
 
 # Собирает аватар. Порядок источников: мир -> файл -> заглушка.
 func _build_rig() -> void:
+	# При респавне рига ещё нет, но старый мог остаться пустым узлом после
+	# того, как части тела разлетелись. Убираем его, чтобы не копить узлы.
+	if rig != null and is_instance_valid(rig):
+		rig.queue_free()
+		rig = null
 	_model_blocks = _load_model_blocks()
 	if _model_blocks.is_empty():
 		_model_blocks = _fallback_model()
-		print("🧍 Player: используется встроенная модель (файл не найден)")
+		print("🧍 Player: using the built-in model (file not found)")
 	else:
-		print("🧍 Player: модель из ", _model_blocks.size(), " частей")
+		print("🧍 Player: model built from ", _model_blocks.size(), " parts")
 
 	rig = AvatarRigScript.new()
 	rig.name = "Rig"
 	add_child(rig)
 	if not rig.build_from_blocks(_model_blocks):
-		push_warning("Player: не удалось собрать риг из модели")
+		push_warning("Player: failed to build the rig from the model")
 	# Диагностика: видно, где оказались ступни и голова ОТНОСИТЕЛЬНО аватара.
 	# Ступни должны быть примерно на -foot_offset, голова на +head_offset.
 	print("🧍 Player rig: foot=", rig.bottom_from_center,
@@ -450,18 +583,32 @@ func _build_rig() -> void:
 		" torso_w=", rig.part_size("torso").x,
 		" eye=", rig.eye_height())
 
+# Облик из аккаунта сайта (игровой клиент): цвета кожи/рубашки и лицо.
+# Ключи "skin", "shirt", "face"; пустые значения не трогают модель.
+func apply_appearance(appearance: Dictionary) -> void:
+	if rig == null or not is_instance_valid(rig):
+		return
+	if appearance.is_empty():
+		return
+	_appearance_cache = appearance.duplicate(true)
+	rig.apply_appearance(
+		str(appearance.get("skin", "")),
+		str(appearance.get("shirt", "")),
+		str(appearance.get("face", "")),
+		appearance.get("accessories", {}))
+
 
 # Ищет модель игрока: сначала в загруженном мире, потом файл.
 func _load_model_blocks() -> Array:
 	# 1) Модель "Player" в мире (её мог поставить пользователь в редакторе)
 	var from_world := _find_player_model_in_world()
 	if not from_world.is_empty():
-		print("🧍 Player: модель найдена в мире")
+		print("🧍 Player: model found in the world")
 		return from_world
 	# 2) Файл res://Player.mbproj
 	var from_file := _read_mbproj(PLAYER_MODEL_PATH)
 	if not from_file.is_empty():
-		print("🧍 Player: модель загружена из ", PLAYER_MODEL_PATH)
+		print("🧍 Player: model loaded from ", PLAYER_MODEL_PATH)
 		return from_file
 	return []
 
@@ -578,12 +725,22 @@ func _fallback_model() -> Array:
 #
 # Радиус — от ТОРСА: в общий габарит входят руки, и капсула получалась
 # вдвое толще туловища, модель «тонула» внутри коллайдера.
+#
+# ВЕРХ ХИТБОКСА ЗАНИЖЕН: голова в коллизию НЕ входит. Капсула доходит
+# только до плеч (65% от роста над центром), поэтому персонаж может
+# проходить под низкими выступами, а попадания «в голову» физически
+# не регистрируются капсулой. Вид от первого лица не затрагивается —
+# камера берёт высоту глаз из рига, а не из капсулы.
 func _build_collision() -> void:
 	var top := 0.6
 	var bot := -0.6
 	var r := 0.25
 	if rig != null:
-		top = maxf(rig.top_from_center, 0.2)
+		# Верх капсулы — уровень плеч, а не макушки.
+		# Коэффициент 0.65: при top_from_center ≈ 1.35 получаем ≈ 0.88 м
+		# над центром. Меняйте под нужную высоту: 0.5 — по грудь,
+		# 0.75 — почти по шею.
+		top = maxf(rig.top_from_center * 0.65, 0.2)
 		bot = minf(rig.bottom_from_center, -0.2)
 		var torso_x := _torso_width()
 		if torso_x > 0.01:
@@ -699,10 +856,227 @@ func _flat_material(color: Color) -> StandardMaterial3D:
 
 
 func set_input_enabled(enabled: bool):
-	input_enabled = enabled
+	# Мёртвому управление не включаем даже если закрывается меню паузы:
+	# вернуть его может только respawn().
+	input_enabled = enabled and not is_dead
+
+
+# ---------------------------------------------------------------- смерть
+
+# Получить урон. source_dir — направление удара/взрыва (для разлёта частей).
+func take_damage(amount: float, source_dir: Vector3 = Vector3.ZERO) -> void:
+	if is_dead or amount <= 0.0:
+		return
+	health = maxf(0.0, health - amount)
+	health_changed.emit(health, max_health)
+	if health <= 0.0:
+		die(source_dir)
+
+
+# Мгновенная смерть (опасный блок, скрипт, пустота).
+func kill(source_dir: Vector3 = Vector3.ZERO) -> void:
+	if is_dead:
+		return
+	health = 0.0
+	health_changed.emit(health, max_health)
+	die(source_dir)
+
+
+# Лечение (из скрипта: лава ранит, аптечка лечит).
+func heal(amount: float) -> void:
+	if is_dead or amount <= 0.0:
+		return
+	health = minf(max_health, health + amount)
+	health_changed.emit(health, max_health)
+
+
+# Установить здоровье напрямую (0..max). 0 — смерть.
+func set_health(value: float) -> void:
+	if is_dead:
+		return
+	health = clampf(value, 0.0, max_health)
+	health_changed.emit(health, max_health)
+	if health <= 0.0:
+		die()
+
+
+# СМЕРТЬ:
+#   * лицо становится грустным;
+#   * части тела отрываются и разлетаются в стороны от ударной волны;
+#   * управление выключается, персонаж не двигается;
+#   * HUD показывает меню с кнопкой Respawn.
+func die(shock_dir: Vector3 = Vector3.ZERO) -> void:
+	if is_dead:
+		return
+	is_dead = true
+	health = 0.0
+	input_enabled = false
+	velocity = Vector3.ZERO
+	# Курсор освобождаем: игрок должен нажать Respawn, а не крутить камеру.
+	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+
+	var host := get_parent()
+	if host == null:
+		host = self
+	var dir := Vector3(shock_dir.x, 0.0, shock_dir.z)
+	if dir.length() < 0.05:
+		dir = -global_transform.basis.z
+	dir = dir.normalized()
+
+	if rig != null and is_instance_valid(rig):
+		# Грустное лицо ДО отрыва головы, чтобы оно уехало вместе с ней.
+		rig.set_face("sad")
+		var keys: Array = rig.parts.keys()
+		for i in range(keys.size()):
+			var mesh: MeshInstance3D = rig.parts[keys[i]]
+			if mesh == null or not is_instance_valid(mesh):
+				continue
+			_spawn_death_part(host, mesh, dir, i)
+		_cleanup_death_parts()
+
+	# Коллизия больше не мешает живым игрокам.
+	collision_layer = 0
+	collision_mask = 0
+	died.emit()
+	print("💀 Player died at ", global_position, " vel=", velocity, " floor=", is_on_floor())
+	# АВТО-РЕСПАВН: через AUTO_RESPAWN_DELAY секунд персонаж возвращается
+	# сам, без меню. Поколение нужно, чтобы ручной Respawn (или повторная
+	# смерть) отменял уже запущенный таймер и не было двойного возрождения.
+	_death_gen += 1
+	_auto_respawn(_death_gen)
+
+
+func _auto_respawn(gen: int) -> void:
+	if not is_inside_tree():
+		return
+	await get_tree().create_timer(AUTO_RESPAWN_DELAY).timeout
+	if not is_instance_valid(self):
+		return
+	if gen != _death_gen:
+		return
+	if is_dead:
+		respawn()
+
+
+# Отрывает часть тела и превращает её в ФИЗИЧЕСКИЙ обломок:
+# летит от ударной волны, падает, стукается о мир и кувыркается.
+func _spawn_death_part(host: Node, mesh: MeshInstance3D, dir: Vector3, index: int) -> void:
+	var xform := mesh.global_transform
+	var world_scale := xform.basis.get_scale().abs()
+	var aabb := mesh.get_aabb()
+	var rb := RigidBody3D.new()
+	rb.name = "DeathPart" + str(index)
+	# Слой 4: обломки сталкиваются с миром (слой 1), но НЕ с игроком
+	# (у персонажа маска 1, поэтому слой 4 его не задевает).
+	rb.collision_layer = 4
+	rb.collision_mask = 1
+	rb.mass = 0.6
+	host.add_child(rb)
+	rb.global_transform = Transform3D(Basis.IDENTITY, xform.origin)
+
+	var shape := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(
+		maxf(aabb.size.x * world_scale.x, 0.05),
+		maxf(aabb.size.y * world_scale.y, 0.05),
+		maxf(aabb.size.z * world_scale.z, 0.05))
+	shape.shape = box
+	rb.add_child(shape)
+
+	# Меш переносим внутрь физического тела с сохранением мировой позы.
+	mesh.reparent(rb, true)
+
+	# Импульс: в сторону удара + вверх + случайный боковой разброс.
+	var side := Vector3(
+		randf_range(-1.0, 1.0),
+		randf_range(0.2, 0.8),
+		randf_range(-0.8, 0.8))
+	var push := (dir * 1.6 + side).normalized()
+	rb.linear_velocity = push * randf_range(3.5, 6.5) + Vector3.UP * randf_range(1.0, 3.0)
+	rb.angular_velocity = Vector3(
+		randf_range(-7.0, 7.0),
+		randf_range(-7.0, 7.0),
+		randf_range(-7.0, 7.0))
+	_death_parts.append(rb)
+
+
+# Убрать физические обломки через несколько секунд, чтобы не копились.
+func _cleanup_death_parts(delay: float = 3.0) -> void:
+	var pending: Array = _death_parts.duplicate()
+	_death_parts.clear()
+	if pending.is_empty():
+		return
+	await get_tree().create_timer(delay).timeout
+	for part in pending:
+		if is_instance_valid(part):
+			part.queue_free()
+
+
+# Респавн на исходной точке появления.
+func respawn(at_position: Variant = null) -> void:
+	if not is_dead:
+		return
+	# Отменяем отложенный авто-респавн этой смерти.
+	_death_gen += 1
+	is_dead = false
+	health = max_health
+	input_enabled = true
+	collision_layer = 2
+	collision_mask = 1
+	velocity = Vector3.ZERO
+	if at_position is Vector3:
+		global_position = at_position
+	else:
+		global_position = _spawn_position
+	# Риг пересобираем: его части улетели при смерти.
+	_build_rig()
+	if not _appearance_cache.is_empty():
+		rig.apply_appearance(
+			str(_appearance_cache.get("skin", "")),
+			str(_appearance_cache.get("shirt", "")),
+			str(_appearance_cache.get("face", "")))
+	respawned.emit()
+	health_changed.emit(health, max_health)
+	# Возвращаем режим мыши: в LOCK-режиме захватываем обратно, иначе
+	# оставляем свободной (обычный режим вращает обзор по ПКМ).
+	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED if lock_mode else Input.MOUSE_MODE_VISIBLE)
+	print("💚 Player respawned at ", global_position)
+
+
+# Полный сброс по кнопке Respawn: персонаж умирает (лицо/разлёт частей)
+# и через короткую паузу возрождается на точке появления. Работает и когда
+# он уже мёртв (тогда сразу respawn).
+func die_and_respawn(delay: float = 0.9) -> void:
+	if is_dead:
+		respawn()
+		return
+	kill()
+	await get_tree().create_timer(delay).timeout
+	if is_instance_valid(self) and is_dead:
+		respawn()
 
 
 # ---------------------------------------------------------------- ввод
+
+func _apply_look_relative(relative: Vector2) -> void:
+	# Пользовательские чувствительность и инверсия. Знак оси:
+	# обычный обзор — минус к relative, инверсия переключает на плюс.
+	var sens := SettingsScript.get_camera_sensitivity()
+	var yaw_sign := 1.0 if SettingsScript.get_camera_invert_x() else -1.0
+	var pitch_sign := 1.0 if SettingsScript.get_camera_invert_y() else -1.0
+	# В шутерском режиме и в виде от первого лица (камера в голове)
+	# мышь/палец вращает ТЕЛО. Дистанция камеры близка к нулю — определяем
+	# первое лицо по зуму, а не по отдельному флагу.
+	if lock_mode or cam_zoom <= ZOOM_FIRST_PERSON + 0.001:
+		body_yaw += yaw_sign * relative.x * MOUSE_SENS * sens
+		orbit_yaw = 0.0
+		look_pitch = clampf(look_pitch + pitch_sign * relative.y * MOUSE_SENS * sens, -1.4, 1.4)
+	else:
+		# ОРБИТА — ПОЛНЫЙ ОБОРОТ 360°.
+		orbit_yaw += yaw_sign * relative.x * ORBIT_SENS * sens
+		orbit_yaw = wrapf(orbit_yaw, -PI, PI)
+		look_pitch = clampf(look_pitch + pitch_sign * relative.y * ORBIT_SENS * sens, -1.2, 1.2)
+
 
 func _unhandled_input(event):
 	if not input_enabled:
@@ -715,6 +1089,13 @@ func _unhandled_input(event):
 		if key.keycode == KEY_L:
 			_toggle_lock()
 			return
+		# V — быстрый переход между третьим и первым лицом. Колесо мыши
+		# тоже работает (плавный зум), но V удобен, когда нужно мгновенно.
+		if key.keycode == KEY_V:
+			# Мгновенный выбор цели; сама камера поедет плавно (см. _update_camera).
+			zoom_target = ZOOM_DEFAULT if zoom_target <= ZOOM_FIRST_PERSON + 0.001 \
+					else ZOOM_FIRST_PERSON
+			return
 		if key.keycode == KEY_F9:
 			_debug_helicopter = not _debug_helicopter
 			print("🚁 Helicopter debug: ", _debug_helicopter)
@@ -724,11 +1105,11 @@ func _unhandled_input(event):
 	if event is InputEventMouseButton:
 		var wheel := event as InputEventMouseButton
 		if wheel.pressed and wheel.button_index == MOUSE_BUTTON_WHEEL_UP:
-			cam_zoom = clampf(cam_zoom - ZOOM_STEP, ZOOM_FIRST_PERSON, ZOOM_MAX)
+			zoom_target = clampf(zoom_target - ZOOM_STEP, ZOOM_FIRST_PERSON, ZOOM_MAX)
 			get_viewport().set_input_as_handled()
 			return
 		if wheel.pressed and wheel.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			cam_zoom = clampf(cam_zoom + ZOOM_STEP, ZOOM_FIRST_PERSON, ZOOM_MAX)
+			zoom_target = clampf(zoom_target + ZOOM_STEP, ZOOM_FIRST_PERSON, ZOOM_MAX)
 			get_viewport().set_input_as_handled()
 			return
 	# ПРАВЫЙ клик — ВРАЩЕНИЕ КАМЕРЫ (обычный режим).
@@ -752,29 +1133,7 @@ func _unhandled_input(event):
 	# Движение мыши
 	if event is InputEventMouseMotion and Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED:
 		var mm := event as InputEventMouseMotion
-		# В шутерском режиме и в виде от первого лица (камера в голове)
-		# мышь вращает ТЕЛО. Дистанция камеры близка к нулю — определяем
-		# первое лицо по зуму, а не по отдельному флагу.
-		if lock_mode or cam_zoom <= ZOOM_FIRST_PERSON + 0.001:
-			# ШУТЕРСКИЙ режим (или вид от первого лица): мышь задаёт ЦЕЛЬ
-			# поворота тела, а догоняет тело в _physics_process — плавно.
-			# Мгновенный rotate_y выглядел рывком при резком движении мыши.
-			body_yaw -= mm.relative.x * MOUSE_SENS
-			# Орбита ОБНУЛЯЕТСЯ: иначе поворот тела и орбита сложились бы,
-			# и камера уехала бы вдвое дальше по кругу.
-			orbit_yaw = 0.0
-			look_pitch = clampf(look_pitch - mm.relative.y * MOUSE_SENS, -1.4, 1.4)
-		else:
-			# ОРБИТА — ПОЛНЫЙ ОБОРОТ 360° (вариант C).
-			#
-			# Угол не ограничивается: камера может облететь персонажа кругом.
-			# Чтобы игрок не «уткнулся» себе в лицо, дистанция камеры растёт
-			# с ростом угла (см. _orbit_distance_factor): на 180° камера
-			# отходит дальше и показывает героя СО СТОРОНЫ, а не в упор.
-			orbit_yaw -= mm.relative.x * ORBIT_SENS
-			# Держим угол в пределах ±PI, чтобы число не росло бесконечно
-			orbit_yaw = wrapf(orbit_yaw, -PI, PI)
-			look_pitch = clampf(look_pitch - mm.relative.y * ORBIT_SENS, -1.2, 1.2)
+		_apply_look_relative(mm.relative)
 		get_viewport().set_input_as_handled()
 
 
@@ -843,7 +1202,30 @@ var _sit_grace := 0.0
 const SIT_GRACE := 0.25
 
 
+
+func max_speed_for_mode() -> float:
+	var base := SPEED
+	if input_enabled and (Input.is_physical_key_pressed(KEY_SHIFT) or touch_sprint):
+		base = SPEED * RUN_MULT
+	if flying or noclip:
+		base *= 1.6
+	return base
+
 func _physics_process(delta):
+	# МЁРТВ: физика движения отключена, камера остаётся на месте.
+	if is_dead:
+		_update_camera(delta)
+		return
+	# Падение в пустоту.
+	if global_position.y < VOID_KILL_Y:
+		kill()
+		return
+
+	# Мобильный обзор: накопленный свайп применяется один раз за кадр.
+	if touch_look.length_squared() > 0.0001:
+		_apply_look_relative(touch_look)
+		touch_look = Vector2.ZERO
+
 	# Отсчитываем запрет автопосадки после вставания
 	if _no_sit_timer > 0.0:
 		_no_sit_timer = maxf(_no_sit_timer - delta, 0.0)
@@ -867,64 +1249,79 @@ func _physics_process(delta):
 		# пробел не срабатывал в тот же кадр.
 		var want_up := false
 		if input_enabled and _sit_grace <= 0.0:
-			if Input.is_physical_key_pressed(KEY_SPACE):
+			if Input.is_physical_key_pressed(KEY_SPACE) or touch_jump:
 				want_up = true
 		if want_up:
 			stand_up()
 			# Дальше идём обычным путём — автопосадка заблокирована, пока
 			# персонаж не сойдёт с площадки.
 		else:
-			# Держим позицию жёстко и не двигаемся
-			global_position = _seat_anchor
-			velocity = Vector3.ZERO
+			# Держим позицию жёстко и едем вместе с сиденьем: точка посадки
+			# пересчитывается из живого трансформа сиденья каждый кадр.
+			_follow_seat()
+			# Наследуем линейную скорость сиденья, чтобы физическое тело
+			# персонажа не отставало от движущегося объекта (поезд, платформа,
+			# лифт) и не «выпрыгивал» назад при смене кадров.
+			if _seat_node.has_meta("physics_body"):
+				var seat_body = _seat_node.get_meta("physics_body")
+				if seat_body is RigidBody3D and is_instance_valid(seat_body):
+					velocity = (seat_body as RigidBody3D).linear_velocity
+				else:
+					velocity = Vector3.ZERO
+			else:
+				velocity = Vector3.ZERO
 			# Анимация сидения всё равно обновляется (для плавного перехода)
 			if rig != null:
 				rig.animate(delta, 0.0, true, 0.0, 0.0)
 			_update_camera(delta)
+			# Обновляем видимость и на сиденье: иначе, войдя в первое лицо
+			# и отдалив камеру, персонаж оставался невидимым на стуле.
+			_update_rig_visibility()
 			return
 
-	if not is_on_floor():
-		velocity.y -= GRAVITY * delta
+	var max_speed := max_speed_for_mode()
+
+	if flying or noclip:
+		velocity.y = 0.0
+		if input_enabled:
+			if Input.is_physical_key_pressed(KEY_SPACE) or touch_jump:
+				velocity.y = max_speed
+			elif Input.is_physical_key_pressed(KEY_CTRL) or touch_down:
+				velocity.y = -max_speed
+	elif not is_on_floor():
+		velocity.y = maxf(velocity.y - GRAVITY * delta, -MAX_FALL_SPEED)
 
 	# АВТОМАТИЧЕСКАЯ ПОСАДКА: стоит на сиденье — сразу садится.
-	# Проверяем до движения: если сели, дальше не идём (следующий кадр
-	# обработается блоком «СИДЕНИЕ» выше).
 	_try_auto_sit()
 	if is_sitting():
 		if rig != null:
 			rig.animate(delta, 0.0, true, 0.0, 0.0)
 		_update_camera(delta)
+		_update_rig_visibility()
 		return
 
-	# ПОВОРОТ ТЕЛА.
-	#
-	# body_yaw — цель поворота, rotation.y — фактический угол. В шутерском
-	# режиме цель задаёт мышь, в орбитальном — доворот по ходу движения
-	# (см. блок движения ниже). Тело догоняет цель плавно, без рывка.
 	rotation.y = lerp_angle(rotation.y, body_yaw,
 			clampf(delta * BODY_TURN_SPEED, 0.0, 1.0))
 
-	var max_speed := SPEED
-	if input_enabled and Input.is_physical_key_pressed(KEY_SHIFT):
-		max_speed = SPEED * RUN_MULT
-
 	if input_enabled:
-		if Input.is_physical_key_pressed(KEY_SPACE) and is_on_floor():
+		if not flying and not noclip and (Input.is_physical_key_pressed(KEY_SPACE) or touch_jump) and is_on_floor():
 			velocity.y = JUMP_VELOCITY
 
 		var input_dir := Vector2.ZERO
-		if Input.is_physical_key_pressed(KEY_W):
-			input_dir.y -= 1.0
-		if Input.is_physical_key_pressed(KEY_S):
-			input_dir.y += 1.0
-		if Input.is_physical_key_pressed(KEY_A):
-			input_dir.x -= 1.0
-		if Input.is_physical_key_pressed(KEY_D):
-			input_dir.x += 1.0
+		if touch_move.length() > 0.01:
+			input_dir = touch_move
+		else:
+			if Input.is_physical_key_pressed(KEY_W):
+				input_dir.y -= 1.0
+			if Input.is_physical_key_pressed(KEY_S):
+				input_dir.y += 1.0
+			if Input.is_physical_key_pressed(KEY_A):
+				input_dir.x -= 1.0
+			if Input.is_physical_key_pressed(KEY_D):
+				input_dir.x += 1.0
 		if input_dir.length() > 0.0:
 			input_dir = input_dir.normalized()
 
-		# НАПРАВЛЕНИЕ ДВИЖЕНИЯ — от КАМЕРЫ.
 		var view_yaw := body_yaw + orbit_yaw
 		var cam_basis := Basis(Vector3.UP, view_yaw)
 		var direction = (cam_basis * Vector3(input_dir.x, 0, input_dir.y)).normalized()
@@ -932,48 +1329,77 @@ func _physics_process(delta):
 			velocity.x = direction.x * max_speed
 			velocity.z = direction.z * max_speed
 			if not lock_mode:
-				# РАЗВОРОТ ТЕЛА — ТОЛЬКО ВПЕРЁД (клавиша W).
-				#
-				# A/D — страйф: тело не крутится, игрок идёт боком.
-				# S — игрок пятится, тело тоже не крутится.
-				#
-				# Раньше на S добавлялось PI, то есть разворот ровно на 180°.
-				# Такой разворот НЕУСТОЙЧИВ: в компенсации считается
-				#     delta = wrapf(orbit + PI, -PI, PI),
-				# и при orbit около нуля результат прыгает между +PI и -PI.
-				# Тело крутилось то в одну, то в другую сторону — «вертолёт».
-				# Особенно заметно в первом лице с зажатой ПКМ, где мышь
-				# постоянно сбрасывает orbit_yaw в ноль.
-				var forward_amount: float = -input_dir.y      # W -> +1
+				var forward_amount: float = -input_dir.y
 				if forward_amount > 0.01:
 					var delta_yaw := wrapf(view_yaw - body_yaw, -PI, PI)
-					# Плавный доворот без рывка
 					var step := delta_yaw * clampf(delta * BODY_TURN_SPEED, 0.0, 1.0)
 					body_yaw += step
-					# КОМПЕНСАЦИЯ: орбита уменьшается на тот же угол, поэтому
-					# сумма body_yaw + orbit_yaw (взгляд камеры) не меняется.
 					orbit_yaw -= step
 					orbit_yaw = wrapf(orbit_yaw, -PI, PI)
-					# Диагностика «вертолёта»: если body_yaw и orbit_yaw растут
-					# вместе, значит компенсация не срабатывает.
-					if _debug_helicopter:
-						print("🚁 body=", rad_to_deg(body_yaw),
-							" orbit=", rad_to_deg(orbit_yaw),
-							" view=", rad_to_deg(body_yaw + orbit_yaw),
-							" step=", rad_to_deg(step),
-							" fwd=", forward_amount)
 		else:
 			velocity.x = move_toward(velocity.x, 0.0, max_speed)
 			velocity.z = move_toward(velocity.z, 0.0, max_speed)
 	else:
 		velocity.x = move_toward(velocity.x, 0.0, SPEED * 4.0)
 		velocity.z = move_toward(velocity.z, 0.0, SPEED * 4.0)
+		if flying or noclip:
+			velocity.y = move_toward(velocity.y, 0.0, SPEED * 4.0)
 
+	var prev_collide := collision_mask
+	if noclip:
+		collision_mask = 0
 	move_and_slide()
+	if noclip:
+		collision_mask = prev_collide
+	_push_rigid_bodies()
 	_try_step_up()
 	_update_animation(delta, max_speed)
 	_update_camera(delta)
 	_update_rig_visibility()
+
+
+# ТОЛКАНИЕ СВОБОДНЫХ БЛОКОВ.
+#
+# Коллизии move_and_slide() сообщают, во что упёрся персонаж. Если это
+# RigidBody3D (блок с Anchored = false или сварка), прикладываем к нему
+# горизонтальную силу в направлении движения. Сила постоянная, а масса
+# объекта равна его размеру — поэтому лёгкие блоки поддаются, тяжёлые
+# сборки едут медленно, а не «прилипают» намертво.
+func _push_rigid_bodies() -> void:
+	# Сидя в транспорте персонаж движется вместе с ним. Если в этот момент
+	# толкать тело сиденья, каждый кадр в точку контакта идёт сила — состав
+	# начинает раскачиваться, переворачиваться и «залипать». Сидя ничего
+	# не толкаем.
+	if _seat_node != null:
+		return
+	var horizontal := Vector3(velocity.x, 0.0, velocity.z)
+	if horizontal.length_squared() < 0.01:
+		return
+	var dir := horizontal.normalized()
+	for i in get_slide_collision_count():
+		var collision := get_slide_collision(i)
+		var collider := collision.get_collider()
+		if not (collider is RigidBody3D) or not is_instance_valid(collider):
+			continue
+		var body := collider as RigidBody3D
+		# Транспорт с PhysicsMove (поезд, машина) игрок не толкает: иначе
+		# персонаж может сдвинуть/опрокинуть состав или ограничить его
+		# скорость до своей и «остановить» поезд.
+		if body.has_meta("physics_move") and bool(body.get_meta("physics_move")):
+			continue
+		# Не толкаем то, что выше пояса: иначе персонаж «запускает» блоки
+		# вверх, просто стоя под ними.
+		var contact := collision.get_position()
+		if contact.y > global_position.y + 1.2:
+			continue
+		body.sleeping = false
+		body.apply_central_force(dir * PUSH_FORCE)
+		# Не разгоняем блок быстрее самого игрока: иначе лёгкий куб
+		# улетал от лёгкого касания.
+		var along := body.linear_velocity.dot(dir)
+		var limit := maxf(horizontal.length(), 1.0)
+		if along > limit:
+			body.linear_velocity -= dir * (along - limit)
 
 
 # ПОДЪЁМ НА СТУПЕНЬКИ.
@@ -1088,6 +1514,12 @@ func _ray(space: PhysicsDirectSpaceState3D, from: Vector3, to: Vector3) -> Dicti
 	return space.intersect_ray(q)
 
 
+# Текущая амплитуда анимации (0..1) — отправляется по сети, чтобы чужие
+# игроки анимировались по фактической скорости, а не по догадкам.
+func get_anim_speed01() -> float:
+	return _speed01
+
+
 # Процедурная анимация: скорость -> размах рук/ног, прыжок -> поза полёта.
 func _update_animation(delta: float, max_speed: float) -> void:
 	if rig == null:
@@ -1117,6 +1549,9 @@ func _update_animation(delta: float, max_speed: float) -> void:
 			_fall_start_y = maxf(_fall_start_y, global_position.y)
 		_air_time += delta
 	else:
+		# ПРИЗЕМЛЕНИЕ. Урона от высоты нет: падения не отнимают здоровье
+		# и не убивают. Смерть возможна только через take_damage()/kill()
+		# (скрипт, опасный блок) или падение в пустоту.
 		_fall_start_y = -1e9
 		_air_time = 0.0
 	var fall_height := 0.0
@@ -1129,10 +1564,10 @@ func _update_animation(delta: float, max_speed: float) -> void:
 	# скорость почти нулевая, а высота ещё не набралась: без него на этом
 	# кадре поза на миг возвращалась в стойку — и было видно резкое
 	# переключение посреди полёта.
-	var flying := air and (velocity.y > 0.05
+	var in_air := air and (velocity.y > 0.05
 			or fall_height > FALL_MIN_HEIGHT
 			or _air_time > AIR_GRACE)
-	var grounded := not flying
+	var grounded := not in_air
 	rig.animate(delta, _speed01, grounded, velocity.y, look_pitch)
 	_stepped_up = false
 
@@ -1144,6 +1579,13 @@ func _update_animation(delta: float, max_speed: float) -> void:
 func _update_camera(delta: float) -> void:
 	if camera == null:
 		return
+	# АНИМИРОВАННЫЙ ЗУМ: колесо/V задают цель, а текущая дистанция плавно
+	# догоняет её. Раньше cam_zoom менялся скачком на шаг колеса — отсюда
+	# ощущение «телепорта» камеры вместо зума.
+	cam_zoom = lerpf(cam_zoom, zoom_target,
+			1.0 - exp(-ZOOM_ANIM_RATE * maxf(delta, 0.0)))
+	if absf(cam_zoom - zoom_target) < 0.005:
+		cam_zoom = zoom_target
 	var pivot := global_position + Vector3(0, _eye_base_y(), 0)
 	# Вид от первого лица: камера строго в голове, БЕЗ сглаживания.
 	#

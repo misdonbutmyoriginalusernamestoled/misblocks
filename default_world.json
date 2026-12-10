@@ -18,7 +18,8 @@
 			"SizeZ": 12.0,
 			"RotX": 0.0,
 			"RotY": 0.0,
-			"RotZ": 0.0
+			"RotZ": 0.0,
+			"Locked": true
 		},
 		{
 			"Id": "corner_r",

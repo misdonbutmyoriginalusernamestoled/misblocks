@@ -14,7 +14,16 @@ var drag_axis = Vector3.ZERO
 var drag_block = null
 var drag_block_initial_rotation = Vector3.ZERO
 var drag_block_initial_pos = Vector3.ZERO
+# Снимок ОРИЕНТАЦИИ/МАСШТАБА блока на момент захвата. Поворот одиночного
+# блока считается от этого снимка в МИРОВЫХ осях, а не сложением углов
+# Эйлера: у уже повёрнутого блока сложение .rotation.x/y/z крутит совсем
+# не ту ось, которую показывает кольцо.
+var drag_block_initial_basis: Basis = Basis.IDENTITY
+var drag_block_initial_scale: Vector3 = Vector3.ONE
+var drag_block_initial_global_pos: Vector3 = Vector3.ZERO
 var is_dragging = false
+# Открыт ли шаг истории именно этого поворота (ровно один commit на драг).
+var _undo_step_open := false
 # ---- ЗАЩИТА ОТ СЛУЧАЙНОГО ДРАГА ----
 # Раньше поворот начинался СРАЗУ при клике по кольцу: малейшее движение
 # мыши вращало блок. Теперь между кликом и поворотом есть порог движения.
@@ -594,6 +603,12 @@ func try_grab_ring():
 		drag_block_initial_rotation = Vector3.ZERO
 		if drag_block != null and is_instance_valid(drag_block):
 			drag_block_initial_rotation = drag_block.rotation
+			# Мировой снимок: basis без масштаба + отдельный масштаб.
+			# Применяем поворот как Basis(ось, угол) * снимок — это верно
+			# для блока в любой исходной ориентации.
+			drag_block_initial_basis = drag_block.global_transform.basis.orthonormalized()
+			drag_block_initial_scale = drag_block.scale
+			drag_block_initial_global_pos = drag_block.global_position
 		drag_block_initial_pos = pivot
 		drag_pivot = pivot
 		
@@ -709,6 +724,11 @@ func get_block_for_entity(gm):
 			return block
 	return null
 
+func _basis_is_finite(b: Basis) -> bool:
+	return is_finite(b.x.x) and is_finite(b.x.y) and is_finite(b.x.z) \
+		and is_finite(b.y.x) and is_finite(b.y.y) and is_finite(b.y.z) \
+		and is_finite(b.z.x) and is_finite(b.z.y) and is_finite(b.z.z)
+
 func _process(delta):
 	# «Взведённый» захват: ждём порог движения — защита от случайного клика
 	if drag_armed and not is_dragging:
@@ -718,7 +738,7 @@ func _process(delta):
 		is_dragging = true
 		# ТОЧКА ОТМЕНЫ: состояние мира ДО поворота (порог пройден).
 		if parent != null and parent.has_method("_push_undo"):
-			parent._push_undo("rotate")
+			_undo_step_open = bool(parent._push_undo("rotate"))
 
 	if is_dragging and dragging_ring != null and drag_block != null:
 		var mouse_pos = viewport.get_mouse_position()
@@ -845,18 +865,29 @@ func _process(delta):
 				gm.rotate_entity(entity_id, drag_axis, accumulated_angle,
 					entity_from_rot, entity_from_pos, _entity_from_scale)
 		else:
-			# Одиночный блок: крутим его самого
-			var new_rotation = drag_block_initial_rotation
-			if drag_axis.x != 0:
-				new_rotation.x = drag_block_initial_rotation.x + accumulated_angle
-			elif drag_axis.y != 0:
-				new_rotation.y = drag_block_initial_rotation.y + accumulated_angle
-			elif drag_axis.z != 0:
-				new_rotation.z = drag_block_initial_rotation.z + accumulated_angle
-			# Сложение углов Эйлера верно только для ненаклонённого блока,
-			# поэтому дополнительно проверяем результат на NaN.
-			if not (is_nan(new_rotation.x) or is_nan(new_rotation.y) or is_nan(new_rotation.z)):
-				drag_block.rotation = new_rotation
+			# Одиночный блок: крутим его самого.
+			#
+			# ПОВОРОТ В МИРОВЫХ ОСЯХ, А НЕ СЛОЖЕНИЕ ЭЙЛЕРА.
+			#
+			# Раньше к .rotation.x/y/z прибавлялся угол. Для повёрнутого
+			# блока локальные оси уже не совпадают с мировыми, поэтому
+			# кольцо X крутило Y/Z, а кольца «вращали не ту ось». Теперь
+			# берём Orientation на момент захвата и умножаем её на поворот
+			# вокруг мировой оси кольца — результат не зависит от исходного
+			# поворота.
+			var axis_world: Vector3 = drag_axis.normalized()
+			var rot_basis: Basis = Basis(axis_world, accumulated_angle) \
+					* drag_block_initial_basis
+			if _basis_is_finite(rot_basis):
+				# Масштаб — СПРАВА (R * S). Basis.scaled() умножает слева
+				# (S * R) и при неравномерном масштабе даёт сдвиг/перекос:
+				# повёрнутый блок терял форму.
+				var scaled := Basis(
+					rot_basis.x * drag_block_initial_scale.x,
+					rot_basis.y * drag_block_initial_scale.y,
+					rot_basis.z * drag_block_initial_scale.z)
+				drag_block.global_transform = Transform3D(
+					scaled, drag_block_initial_global_pos)
 		
 		# Обводку пересоздаём ТОЛЬКО для одиночного блока.
 		#
@@ -877,7 +908,8 @@ func _process(delta):
 		drag_block = null
 		_hide_angle_label()
 		# КОНЕЦ ШАГА ИСТОРИИ: фиксируем «после».
-		if parent != null and parent.has_method("_commit_undo"):
+		if _undo_step_open and parent != null and parent.has_method("_commit_undo"):
+			_undo_step_open = false
 			parent._commit_undo()
 		# КОЛЬЦА — ПО НОВОЙ ОРИЕНТАЦИИ БЛОКА.
 		#
@@ -897,14 +929,10 @@ func _process(delta):
 		_check_ring_hover()
 
 func _update_outline_position(block):
-	if block == null:
-		return
-	
-	if parent.has_method("get_selection"):
-		var selection = parent.get_selection()
-		if selection:
-			selection._remove_outline()
-			selection._create_outline(block)
+	# Selection._process обновляет обводку каждый кадр сам (и умеет
+	# несколько блоков). Пересоздание каркаса здесь каждый кадр вращения
+	# было лишней работой и плодило/удаляло десятки нод в секунду.
+	pass
 
 # Держит кольца в ЦЕНТРЕ вращения.
 #

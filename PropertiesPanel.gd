@@ -2,12 +2,13 @@ extends VBoxContainer
 class_name PropertiesPanel
 
 const Units = preload("res://Units.gd")
-const PopupFade = preload("res://PopupFade.gd")
+const SettingsScript = preload("res://Settings.gd")
+const UIScaleUtil = preload("res://UIScale.gd")
+const AssetHelper = preload("res://AssetLoader.gd")
 
 var builder = null
 var connector = null
 
-var search_edit: LineEdit
 var _scroll: ScrollContainer
 var _props_box: VBoxContainer
 
@@ -26,8 +27,27 @@ var size_z: SpinBox
 var rot_x: SpinBox
 var rot_y: SpinBox
 var rot_z: SpinBox
+# Anchor / Lock are object flags now (the toolbar tools were removed).
+# Anchored = frozen (no rigid-body simulation), Locked = cannot be picked
+# in the 3D viewport. Both are also writable from MisLua scripts.
+var anchored_check: Control
+var locked_check: Control
+var can_collide_check: Control
+var sculpture_use_single_color_check: Control
 
 var _last_shown_id = ""
+var _live_poll_accum := 0.0
+const LIVE_POLL_INTERVAL := 0.05
+
+# ---- Мультивыбор геометрических фигур ----
+# Панель умеет править НЕСКОЛЬКО блоков сразу (только блоки/фигуры; свет,
+# текст, звук и сущности в мультирежим не попадают). Для позиции правка
+# считается как СМЕЩЕНИЕ относительно первого блока, чтобы фигуры не
+# схлопнулись в одну точку. Размер/поворот/цвет/материал применяются
+# абсолютно ко всем выбранным.
+var _multi_active := false
+var _multi_ids: Array = []
+var _multi_ref_block: MeshInstance3D = null
 
 var entity_section: VBoxContainer
 var name_edit: LineEdit
@@ -56,11 +76,11 @@ var lighting_section: VBoxContainer
 var lighting_time_spin: SpinBox
 
 var sound_section: VBoxContainer
-var sound_path_edit: LineEdit
 var sound_volume: SpinBox
 var sound_range: SpinBox
 var sound_enabled_chk
 var sound_looped_chk
+var sound_asset_edit: LineEdit
 var current_sound_id := ""
 
 var text_section: VBoxContainer
@@ -82,6 +102,7 @@ var _text_border_color_popup: PopupPanel = null
 var _text_border_color_picker: ColorPicker = null
 var _text_border_color_value := Color.BLACK
 var text_offset: SpinBox
+var text_rotation: SpinBox
 var text_visible_chk
 var current_text_id := ""
 
@@ -92,6 +113,46 @@ var click_wheel_chk
 var click_maxdist: SpinBox
 var current_click_id := ""
 
+var decal_section: VBoxContainer
+var decal_asset_edit: LineEdit
+var decal_face_dd: OptionButton
+var decal_size: SpinBox
+var decal_stretch_chk
+var decal_transparency: SpinBox
+var decal_visible_chk
+var current_decal_id := ""
+
+var physicsmove_section: VBoxContainer
+var pmove_look_x: SpinBox
+var pmove_look_y: SpinBox
+var pmove_look_z: SpinBox
+var pmove_force: SpinBox
+var pmove_speed: SpinBox
+var pmove_enabled_chk
+var pmove_own_dir_chk
+var pmove_follow_rails_chk
+var pmove_anti_gravity_chk
+var pmove_ignore_world_chk
+var pmove_align_dir_chk
+var current_physicsmove_id := ""
+
+var weld_section: VBoxContainer
+var weld_c0_label: Label
+var weld_c1_label: Label
+var weld_c0_pick: Button
+var weld_c1_pick: Button
+var current_weld_id := ""
+
+var value_section: VBoxContainer
+var value_type_dd: OptionButton
+var value_bool_row: HBoxContainer
+var value_bool_chk
+var value_int_row: HBoxContainer
+var value_int_spin: SpinBox
+var value_string_row: HBoxContainer
+var value_string_edit: LineEdit
+var current_value_id := ""
+
 func init(b):
 	builder = b
 	set_process(true)
@@ -101,17 +162,6 @@ func _build_ui():
 	add_theme_constant_override("separation", 2)
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
-
-	search_edit = LineEdit.new()
-	search_edit.placeholder_text = "Search properties..."
-	search_edit.clear_button_enabled = true
-	search_edit.set_meta("is_rename_field", true)
-	search_edit.custom_minimum_size = Vector2(0, 24)
-	search_edit.add_theme_stylebox_override("normal", Stylesheet.line_edit_normal())
-	search_edit.add_theme_stylebox_override("focus", Stylesheet.line_edit_focus())
-	search_edit.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
-	search_edit.text_changed.connect(_on_search_changed)
-	add_child(search_edit)
 
 	_scroll = ScrollContainer.new()
 	_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -130,6 +180,10 @@ func _build_ui():
 	_build_sound_section()
 	_build_text_section()
 	_build_click_section()
+	_build_decal_section()
+	_build_physicsmove_section()
+	_build_weld_section()
+	_build_value_section()
 	_build_lighting_section()
 
 	# ===== Appearance =====
@@ -153,7 +207,6 @@ func _build_ui():
 	color_btn.name = "ColorButton"
 	color_btn.custom_minimum_size = Vector2(64, 24)
 	color_btn.focus_mode = Control.FOCUS_NONE
-	color_btn.tooltip_text = "Pick block color"
 	color_btn.pressed.connect(_open_color_palette)
 	_style_color_picker_button(color_btn)
 	color_row.add_child(color_btn)
@@ -190,6 +243,25 @@ func _build_ui():
 	mat_row.add_child(material_dd)
 	_props_box.add_child(mat_row)
 
+	_props_box.add_child(_make_section_title("Behaviour"))
+	anchored_check = _make_check_row(_props_box, "Anchored")
+	if anchored_check != null and anchored_check.has_signal("toggled"):
+		anchored_check.toggled.connect(_on_anchored_toggled)
+
+	can_collide_check = _make_check_row(_props_box, "Can Collide")
+	if can_collide_check != null and can_collide_check.has_signal("toggled"):
+		can_collide_check.toggled.connect(_on_can_collide_toggled)
+
+	locked_check = _make_check_row(_props_box, "Locked")
+	if locked_check != null and locked_check.has_signal("toggled"):
+		locked_check.toggled.connect(_on_locked_toggled)
+
+	sculpture_use_single_color_check = _make_check_row(_props_box, "Use Single Color")
+	if sculpture_use_single_color_check != null:
+		sculpture_use_single_color_check.tooltip_text = "When enabled, sculpture uses its own material/color. When disabled, operand and negate cut colors remain visible."
+	if sculpture_use_single_color_check != null and sculpture_use_single_color_check.has_signal("toggled"):
+		sculpture_use_single_color_check.toggled.connect(_on_sculpture_use_single_color_toggled)
+
 	var pos_limit := 1000000000.0
 	_props_box.add_child(_make_section_title("Position"))
 	pos_x = _make_axis_row("X", _on_pos_changed.bind("X"), -pos_limit, pos_limit, 0.0001, 0.5)
@@ -208,6 +280,7 @@ func _build_ui():
 	rot_z = _make_axis_row("Z", _on_rot_changed.bind("Z"), -360.0, 360.0, 0.01, 15.0, false)
 
 	_set_enabled(false)
+	_populate(null)
 
 func _make_section_title(text: String) -> Label:
 	var l = Label.new()
@@ -248,6 +321,25 @@ func _make_axis_row(axis: String, on_changed: Callable,
 		_props_box.add_child(row)
 	else:
 		add_child(row)
+	return spin
+
+# Числовое поле с подписью внутри произвольной секции (для PhysicsMove).
+func _make_prop_spin(parent: VBoxContainer, caption: String,
+		min_v: float, max_v: float, step_v: float, on_changed: Callable) -> SpinBox:
+	var row = HBoxContainer.new()
+	var label = Label.new()
+	label.text = caption
+	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(label)
+	var spin = SpinBox.new()
+	spin.min_value = min_v
+	spin.max_value = max_v
+	spin.step = step_v
+	spin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	spin.value_changed.connect(on_changed)
+	_style_spin(spin)
+	row.add_child(spin)
+	parent.add_child(row)
 	return spin
 
 # ===== Стилизация в тёмной квадратной схеме =====
@@ -412,18 +504,20 @@ func _show_palette_popup(popup: PopupPanel, btn: Button, want_size: Vector2i) ->
 	if target.y < limit.position.y:
 		target.y = limit.position.y
 
-	popup.size = want_size
+	# Встроенный попап рисуется внутри главного окна и масштабируется вместе
+	# с ним, поэтому его размер — дизайнерский. Умножать ещё раз нельзя.
+	var content_scale := SettingsScript.get_ui_content_scale()
+	if SettingsScript.uses_embedded_subwindows():
+		content_scale = 1.0
+	popup.size = Vector2i(Vector2(want_size) * content_scale)
 	popup.position = target
 	# Попап попадает в дерево только ЗДЕСЬ (см. _build_color_popup):
 	# добавленный заранее мог всплыть сам при пересчёте layout.
 	if popup.get_parent() == null:
 		var host: Node = get_tree().root if get_tree() != null else self
 		host.add_child(popup)
+	UIScaleUtil.apply(popup, content_scale)
 	popup.popup()
-	# Плавное проявление содержимого палитры. Сама PopupPanel — это Window,
-	# и её modulate не действует (см. PopupFade), поэтому анимируются дети:
-	# ColorPicker — обычный Control, его прозрачность работает.
-	PopupFade.fade_contents(popup)
 
 
 func _open_color_palette():
@@ -495,9 +589,21 @@ func _on_text_border_palette_changed(c: Color) -> void:
 
 # ===== Слежение за выделением =====
 func _process(delta):
+	_live_poll_accum += delta
+	if _live_poll_accum < LIVE_POLL_INTERVAL:
+		return
+	_live_poll_accum = 0.0
 	# В режиме сущности панель заполняется show_entity_props() вручную —
 	# слежение за блоком не мешаем.
 	if entity_mode:
+		return
+	# Мультивыбор блоков: не перезаписываем панель одним «главным» блоком,
+	# только подтягиваем живые значения трансформации.
+	if _multi_active:
+		if _multi_ref_block != null and is_instance_valid(_multi_ref_block):
+			_update_pos_live(_multi_ref_block)
+			_update_size_live(_multi_ref_block)
+			_update_rot_live(_multi_ref_block)
 		return
 	var conn = _resolve_connector()
 	if conn == null:
@@ -530,12 +636,22 @@ func _resolve_connector():
 		return connector
 	return null
 
+# Полный сброс панели при снятии выделения (клик по пустому месту).
+# _populate(null) сам чистит секции и значения, но entity_mode иначе
+# оставлял панель в режиме старой сущности и блокировал живое обновление.
+func clear_selection_ui() -> void:
+	entity_mode = false
+	current_entity_id = ""
+	_last_shown_id = ""
+	_populate(null)
+
 func _populate(block):
 	if block == null or not is_instance_valid(block):
-		# Дефокус: сбрасываем значения, чтобы было видно, что блок не выбран
+		# Дефокус: убираем всё содержимое, чтобы панель была пустой.
 		if entity_section:
 			entity_section.visible = false
-		_set_transform_sections_visible(true)
+		_hide_component_sections("")
+		_set_transform_sections_visible(false)
 		_reset_values()
 		_set_enabled(false)
 		return
@@ -572,6 +688,8 @@ func _populate(block):
 		parent_label.text = pname if pname != "" else "World"
 	if pick_btn:
 		pick_btn.disabled = false
+	if sculpture_use_single_color_check:
+		sculpture_use_single_color_check.visible = str(block.get_meta("type", "")) == "Sculpture"
 
 	# Материал может лежать на инстансе (override — его ставят скрипты
 	# MisLua и _apply_properties_to_block) или в самом меше.
@@ -615,6 +733,17 @@ func _populate(block):
 	if mat_idx < 0:
 		mat_idx = 0
 	material_dd.select(mat_idx)
+	if anchored_check:
+		anchored_check.set_checked(bool(block.get_meta("anchored", true)))
+	if can_collide_check:
+		can_collide_check.set_checked(bool(block.get_meta("can_collide", true)))
+	if locked_check:
+		locked_check.set_checked(bool(block.get_meta("locked", false)))
+	if sculpture_use_single_color_check:
+		var is_sculpture := str(block.get_meta("type", "")) == "Sculpture"
+		sculpture_use_single_color_check.visible = is_sculpture
+		if sculpture_use_single_color_check.has_method("set_checked"):
+			sculpture_use_single_color_check.set_checked(bool(block.get_meta("sculpture_use_single_color", false)))
 
 # Принудительно перечитать свойства текущего выбранного блока
 # (вызывается после изменений из скриптов MisLua).
@@ -669,6 +798,9 @@ func _transform_in_focus() -> bool:
 	return false
 
 func _reset_values():
+	_multi_active = false
+	_multi_ids = []
+	_multi_ref_block = null
 	# Явно обнуляем поля при снятии выделения
 	if light_section:
 		light_section.visible = false
@@ -732,6 +864,52 @@ func _on_color_changed(color: Color):
 func _on_transparency_changed(value: float):
 	_apply_property("transparency", value)
 
+func _on_anchored_toggled(pressed: bool):
+	# Anchored меняет физику блока/модели — это отдельный шаг истории.
+	# Без него Ctrl+Z после снятия/постановки якоря откатывал более старое
+	# действие (например, группировку модели).
+	if builder != null and builder.has_method("_push_undo"):
+		builder._push_undo("anchor")
+	_apply_property("anchored", pressed)
+	if builder != null and builder.has_method("_finish_undo"):
+		builder._finish_undo()
+
+func _on_locked_toggled(pressed: bool):
+	_apply_property("locked", pressed)
+
+func _on_can_collide_toggled(pressed: bool):
+	_apply_property("can_collide", pressed)
+
+func _on_sculpture_use_single_color_toggled(pressed: bool) -> void:
+	var conn = _resolve_connector()
+	if conn == null or not conn.has_method("get_selected_id"):
+		return
+	var bid := str(conn.get_selected_id())
+	if bid == "":
+		return
+	var gm = _game_main()
+	if gm == null or not gm.has_method("get_block_by_id"):
+		return
+	var block = gm.get_block_by_id(bid)
+	if block == null or not gm.block_metadata.has(block):
+		return
+	var meta: Dictionary = gm.block_metadata[block]
+	if str(meta.get("type", "")) != "Sculpture":
+		return
+	if builder != null and builder.has_method("_push_undo"):
+		builder._push_undo("sculpture single color")
+	meta["sculpture_use_single_color"] = pressed
+	block.set_meta("sculpture_use_single_color", pressed)
+	gm.block_metadata[block] = meta
+	await gm._rebuild_sculpture_geometry(block, meta)
+	gm.block_metadata[block] = meta
+	gm._apply_properties_to_block(block, meta)
+	gm._sync_blocks_to_project()
+	if builder != null and builder.has_method("_finish_undo"):
+		builder._finish_undo()
+	if is_instance_valid(block):
+		_populate(block)
+
 func _on_pos_changed(value: float, axis: String):
 	_apply_property(axis.to_lower(), value)
 
@@ -792,7 +970,6 @@ func _build_entity_section():
 	pick_btn = Button.new()
 	pick_btn.text = "Pick"
 	pick_btn.focus_mode = Control.FOCUS_NONE
-	pick_btn.tooltip_text = "Click an object (block/model/group) to make it the parent. Esc — cancel."
 	pick_btn.add_theme_stylebox_override("normal", Stylesheet.button_normal())
 	pick_btn.add_theme_stylebox_override("hover", Stylesheet.button_hover())
 	pick_btn.add_theme_stylebox_override("pressed", Stylesheet.button_pressed())
@@ -817,7 +994,6 @@ func _build_entity_section():
 	primary_pick_btn = Button.new()
 	primary_pick_btn.text = "Pick"
 	primary_pick_btn.focus_mode = Control.FOCUS_NONE
-	primary_pick_btn.tooltip_text = "Click a block of THIS model to make it the PrimaryPart. Esc — cancel."
 	primary_pick_btn.add_theme_stylebox_override("normal", Stylesheet.button_normal())
 	primary_pick_btn.add_theme_stylebox_override("hover", Stylesheet.button_hover())
 	primary_pick_btn.add_theme_stylebox_override("pressed", Stylesheet.button_pressed())
@@ -976,7 +1152,6 @@ func _build_lighting_section():
 	lighting_time_spin.max_value = 24.0
 	lighting_time_spin.step = 0.25
 	lighting_time_spin.suffix = " h"
-	lighting_time_spin.tooltip_text = "Время суток в часах (0-24). 12 — полдень, солнце в зените."
 	lighting_time_spin.value_changed.connect(_on_lighting_time_changed)
 	_style_spin(lighting_time_spin)
 	time_row.add_child(lighting_time_spin)
@@ -994,31 +1169,23 @@ func _build_sound_section():
 	sound_section.add_theme_constant_override("separation", 4)
 	sound_section.add_child(_make_section_title("Sound"))
 
-	# Path: относительный путь в проекте + кнопка выбора файла
-	var path_row = HBoxContainer.new()
-	var path_label = Label.new()
-	path_label.text = "Path"
-	path_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	path_row.add_child(path_label)
-	sound_path_edit = LineEdit.new()
-	sound_path_edit.custom_minimum_size = Vector2(150, 24)
-	sound_path_edit.set_meta("is_rename_field", true)
-	sound_path_edit.add_theme_stylebox_override("normal", Stylesheet.line_edit_normal())
-	sound_path_edit.add_theme_stylebox_override("focus", Stylesheet.line_edit_focus())
-	sound_path_edit.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
-	sound_path_edit.text_submitted.connect(_on_sound_path_submitted)
-	path_row.add_child(sound_path_edit)
-	var browse_btn = Button.new()
-	browse_btn.text = "Browse"
-	browse_btn.focus_mode = Control.FOCUS_NONE
-	browse_btn.tooltip_text = "Choose a sound file from disk (wav/ogg/mp3). It is copied into the project folder."
-	browse_btn.add_theme_stylebox_override("normal", Stylesheet.button_normal())
-	browse_btn.add_theme_stylebox_override("hover", Stylesheet.button_hover())
-	browse_btn.add_theme_stylebox_override("pressed", Stylesheet.button_pressed())
-	browse_btn.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
-	browse_btn.pressed.connect(_on_sound_browse)
-	path_row.add_child(browse_btn)
-	sound_section.add_child(path_row)
+	# AssetID из MisCreate (astid:<число>). Главнее локального Path: файл
+	# скачивается с сайта, поэтому проект не зависит от папки sounds/.
+	var sa_row = HBoxContainer.new()
+	var sa_label = Label.new()
+	sa_label.text = "AssetID"
+	sa_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	sa_row.add_child(sa_label)
+	sound_asset_edit = LineEdit.new()
+	sound_asset_edit.custom_minimum_size = Vector2(150, 24)
+	sound_asset_edit.set_meta("is_rename_field", true)
+	sound_asset_edit.placeholder_text = "astid:900001"
+	sound_asset_edit.add_theme_stylebox_override("normal", Stylesheet.line_edit_normal())
+	sound_asset_edit.add_theme_stylebox_override("focus", Stylesheet.line_edit_focus())
+	sound_asset_edit.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
+	sound_asset_edit.text_submitted.connect(_on_sound_asset_submitted)
+	sa_row.add_child(sound_asset_edit)
+	sound_section.add_child(sa_row)
 
 	# Volume: громкость 0..1
 	var vol_row = HBoxContainer.new()
@@ -1045,7 +1212,6 @@ func _build_sound_section():
 	sound_range.min_value = 0.0
 	sound_range.max_value = 500.0
 	sound_range.step = 1.0
-	sound_range.tooltip_text = "Distance in meters (0 = heard everywhere)"
 	sound_range.value_changed.connect(_on_sound_range_changed)
 	_style_spin(sound_range)
 	range_row.add_child(sound_range)
@@ -1076,10 +1242,11 @@ func _build_sound_section():
 	lp_row.add_child(sound_looped_chk)
 	sound_section.add_child(lp_row)
 
-	# Кнопки Play/Stop для быстрой проверки в редакторе
+	# Play/Stop — прослушивание звука прямо в редакторе. В игре звук
+	# запускается автоматически, эти кнопки на игру не влияют.
 	var play_row = HBoxContainer.new()
 	var play_btn = Button.new()
-	play_btn.text = "▶ Play"
+	play_btn.text = "▶ Preview"
 	play_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	play_btn.focus_mode = Control.FOCUS_NONE
 	play_btn.add_theme_stylebox_override("normal", Stylesheet.button_normal())
@@ -1153,7 +1320,6 @@ func _build_text_section():
 	text_color_btn.name = "TextColorButton"
 	text_color_btn.custom_minimum_size = Vector2(64, 24)
 	text_color_btn.focus_mode = Control.FOCUS_NONE
-	text_color_btn.tooltip_text = "Pick text color"
 	text_color_btn.pressed.connect(_open_text_color_palette.bind(false))
 	_style_color_picker_button(text_color_btn)
 	_set_button_color(text_color_btn, _text_color_value)
@@ -1183,7 +1349,9 @@ func _build_text_section():
 	fs_row.add_child(fs_label)
 	text_fontsize = SpinBox.new()
 	text_fontsize.min_value = 8
-	text_fontsize.max_value = 512
+	# Практически без верхнего предела: размер шрифта задаётся в пикселях
+	# текстуры подписи, и большие значения нужны для гигантских надписей.
+	text_fontsize.max_value = 100000
 	text_fontsize.step = 1
 	text_fontsize.value_changed.connect(_on_text_fontsize_changed)
 	_style_spin(text_fontsize)
@@ -1226,6 +1394,7 @@ func _build_text_section():
 	str_row.add_child(str_label)
 	text_stretch_chk = preload("res://SnapCheck.gd").new()
 	text_stretch_chk.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	text_stretch_chk.tooltip_text = "Stretch the text across the whole face width (may distort letters)"
 	if text_stretch_chk.has_signal("toggled"):
 		text_stretch_chk.toggled.connect(_on_text_stretch_toggled)
 	str_row.add_child(text_stretch_chk)
@@ -1239,6 +1408,7 @@ func _build_text_section():
 	asc_row.add_child(asc_label)
 	text_autoscale_chk = preload("res://SnapCheck.gd").new()
 	text_autoscale_chk.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	text_autoscale_chk.tooltip_text = "Fit the text into the face, keeping letter proportions"
 	if text_autoscale_chk.has_signal("toggled"):
 		text_autoscale_chk.toggled.connect(_on_text_autoscale_toggled)
 	asc_row.add_child(text_autoscale_chk)
@@ -1271,7 +1441,6 @@ func _build_text_section():
 	text_border_color_btn.name = "TextBorderColorButton"
 	text_border_color_btn.custom_minimum_size = Vector2(64, 24)
 	text_border_color_btn.focus_mode = Control.FOCUS_NONE
-	text_border_color_btn.tooltip_text = "Pick border color"
 	text_border_color_btn.pressed.connect(_open_text_color_palette.bind(true))
 	_style_color_picker_button(text_border_color_btn)
 	_set_button_color(text_border_color_btn, _text_border_color_value)
@@ -1292,6 +1461,21 @@ func _build_text_section():
 	_style_spin(text_offset)
 	off_row.add_child(text_offset)
 	text_section.add_child(off_row)
+
+	# Rotation: поворот подписи вокруг нормали грани (в градусах)
+	var rot_row = HBoxContainer.new()
+	var rot_label = Label.new()
+	rot_label.text = "Rotation"
+	rot_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	rot_row.add_child(rot_label)
+	text_rotation = SpinBox.new()
+	text_rotation.min_value = -360.0
+	text_rotation.max_value = 360.0
+	text_rotation.step = 1.0
+	text_rotation.value_changed.connect(_on_text_rotation_changed)
+	_style_spin(text_rotation)
+	rot_row.add_child(text_rotation)
+	text_section.add_child(rot_row)
 
 	# Visible
 	var vis_row = HBoxContainer.new()
@@ -1337,7 +1521,6 @@ func _build_click_section():
 	click_maxdist.min_value = 1.0
 	click_maxdist.max_value = 500.0
 	click_maxdist.step = 1.0
-	click_maxdist.tooltip_text = "From how far a click still counts (meters)"
 	click_maxdist.value_changed.connect(_on_click_maxdist_changed)
 	_style_spin(click_maxdist)
 	md_row.add_child(click_maxdist)
@@ -1348,6 +1531,260 @@ func _build_click_section():
 		_props_box.add_child(click_section)
 	else:
 		add_child(click_section)
+
+# Секция параметров компонента Decal (картинка из MisCreate).
+func _build_decal_section():
+	decal_section = VBoxContainer.new()
+	decal_section.add_theme_constant_override("separation", 4)
+	decal_section.add_child(_make_section_title("Decal"))
+
+	# AssetID — главное поле: astid:<число> со страницы MisCreate.
+	var asset_row = HBoxContainer.new()
+	var asset_label = Label.new()
+	asset_label.text = "AssetID"
+	asset_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	asset_row.add_child(asset_label)
+	decal_asset_edit = LineEdit.new()
+	decal_asset_edit.custom_minimum_size = Vector2(150, 24)
+	decal_asset_edit.set_meta("is_rename_field", true)
+	decal_asset_edit.placeholder_text = "astid:900002"
+	decal_asset_edit.add_theme_stylebox_override("normal", Stylesheet.line_edit_normal())
+	decal_asset_edit.add_theme_stylebox_override("focus", Stylesheet.line_edit_focus())
+	decal_asset_edit.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
+	decal_asset_edit.text_submitted.connect(_on_decal_asset_submitted)
+	asset_row.add_child(decal_asset_edit)
+	decal_section.add_child(asset_row)
+
+	# Face: к какой грани приклеена картинка.
+	var face_row = HBoxContainer.new()
+	var face_label = Label.new()
+	face_label.text = "Face"
+	face_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	face_row.add_child(face_label)
+	decal_face_dd = OptionButton.new()
+	for f in ["Top", "Bottom", "Front", "Back", "Left", "Right"]:
+		decal_face_dd.add_item(f)
+	decal_face_dd.custom_minimum_size = Vector2(100, 24)
+	decal_face_dd.item_selected.connect(_on_decal_face_selected)
+	_style_option_button(decal_face_dd)
+	face_row.add_child(decal_face_dd)
+	decal_section.add_child(face_row)
+
+	# Size: доля грани. Stretch ниже решает, растягивать картинку на всю
+	# область или вписывать с сохранением пропорций.
+	var size_row = HBoxContainer.new()
+	var size_label = Label.new()
+	size_label.text = "Size"
+	size_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_row.add_child(size_label)
+	decal_size = SpinBox.new()
+	decal_size.min_value = 0.05
+	decal_size.max_value = 1.0
+	decal_size.step = 0.05
+	decal_size.value_changed.connect(_on_decal_size_changed)
+	_style_spin(decal_size)
+	size_row.add_child(decal_size)
+	decal_section.add_child(size_row)
+
+	# Stretch: растянуть картинку на всю выбранную область (по умолчанию да,
+	# чтобы декаль закрывала грань парта целиком).
+	decal_stretch_chk = _make_check_row(decal_section, "Stretch")
+	if decal_stretch_chk != null and decal_stretch_chk.has_signal("toggled"):
+		decal_stretch_chk.toggled.connect(_on_decal_stretch_toggled)
+
+	# Transparency: 0 = непрозрачная.
+	var tr_row = HBoxContainer.new()
+	var tr_label = Label.new()
+	tr_label.text = "Transparency"
+	tr_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tr_row.add_child(tr_label)
+	decal_transparency = SpinBox.new()
+	decal_transparency.min_value = 0.0
+	decal_transparency.max_value = 1.0
+	decal_transparency.step = 0.05
+	decal_transparency.value_changed.connect(_on_decal_transparency_changed)
+	_style_spin(decal_transparency)
+	tr_row.add_child(decal_transparency)
+	decal_section.add_child(tr_row)
+
+	decal_visible_chk = _make_check_row(decal_section, "Visible")
+	if decal_visible_chk != null and decal_visible_chk.has_signal("toggled"):
+		decal_visible_chk.toggled.connect(_on_decal_visible_toggled)
+
+	decal_section.visible = false
+	if _props_box != null:
+		_props_box.add_child(decal_section)
+	else:
+		add_child(decal_section)
+
+# Секция параметров компонента PhysicsMove (сила, тянущая блок/модель).
+func _build_physicsmove_section():
+	physicsmove_section = VBoxContainer.new()
+	physicsmove_section.add_theme_constant_override("separation", 4)
+	physicsmove_section.add_child(_make_section_title("PhysicsMove"))
+
+	pmove_look_x = _make_prop_spin(physicsmove_section, "Look X",
+			-100.0, 100.0, 0.01, _on_pmove_look_changed)
+	pmove_look_y = _make_prop_spin(physicsmove_section, "Look Y",
+			-100.0, 100.0, 0.01, _on_pmove_look_changed)
+	pmove_look_z = _make_prop_spin(physicsmove_section, "Look Z",
+			-100.0, 100.0, 0.01, _on_pmove_look_changed)
+	pmove_force = _make_prop_spin(physicsmove_section, "Force",
+			-100000.0, 100000.0, 0.5, _on_pmove_force_changed)
+	pmove_speed = _make_prop_spin(physicsmove_section, "Speed",
+			0.0, 10000.0, 0.1, _on_pmove_speed_changed)
+	pmove_enabled_chk = _make_check_row(physicsmove_section, "Enabled")
+	if pmove_enabled_chk != null and pmove_enabled_chk.has_signal("toggled"):
+		pmove_enabled_chk.toggled.connect(_on_pmove_enabled_toggled)
+	# Use Own Direction — тяга вдоль локальной -Z блока (как CFrame.LookVector
+	# в Roblox). Поверни блок — поезд поедет в эту сторону, в т.ч. по диагонали.
+	pmove_own_dir_chk = _make_check_row(physicsmove_section, "Use Own Direction")
+	if pmove_own_dir_chk != null and pmove_own_dir_chk.has_signal("toggled"):
+		pmove_own_dir_chk.toggled.connect(_on_pmove_own_dir_toggled)
+	# Езда по рельсам: направление тяги берётся из ближайшего сегмента модели
+	# Rails, корпус доворачивается по пути. Для поездов включать вместе с
+	# Anti Gravity и Ignore World — иначе колёса цепляются за стыки.
+	pmove_follow_rails_chk = _make_check_row(physicsmove_section, "Follow Rails")
+	if pmove_follow_rails_chk != null and pmove_follow_rails_chk.has_signal("toggled"):
+		pmove_follow_rails_chk.toggled.connect(_on_pmove_follow_rails_toggled)
+	pmove_anti_gravity_chk = _make_check_row(physicsmove_section, "Anti Gravity")
+	if pmove_anti_gravity_chk != null and pmove_anti_gravity_chk.has_signal("toggled"):
+		pmove_anti_gravity_chk.toggled.connect(_on_pmove_anti_gravity_toggled)
+	pmove_ignore_world_chk = _make_check_row(physicsmove_section, "Ignore World")
+	if pmove_ignore_world_chk != null and pmove_ignore_world_chk.has_signal("toggled"):
+		pmove_ignore_world_chk.toggled.connect(_on_pmove_ignore_world_toggled)
+	pmove_align_dir_chk = _make_check_row(physicsmove_section, "Align To Direction")
+	if pmove_align_dir_chk != null and pmove_align_dir_chk.has_signal("toggled"):
+		pmove_align_dir_chk.toggled.connect(_on_pmove_align_dir_toggled)
+
+	physicsmove_section.visible = false
+	if _props_box != null:
+		_props_box.add_child(physicsmove_section)
+	else:
+		add_child(physicsmove_section)
+
+# Секция параметров компонента Weld (жёсткая сварка двух блоков).
+func _build_weld_section():
+	weld_section = VBoxContainer.new()
+	weld_section.add_theme_constant_override("separation", 4)
+	weld_section.add_child(_make_section_title("Weld"))
+	var c0 := _make_block_ref_row(weld_section, "C0 (attach to)", "C0")
+	weld_c0_label = c0[0]
+	weld_c0_pick = c0[1]
+	var c1 := _make_block_ref_row(weld_section, "C1 (attached)", "C1")
+	weld_c1_label = c1[0]
+	weld_c1_pick = c1[1]
+	weld_section.visible = false
+	if _props_box != null:
+		_props_box.add_child(weld_section)
+	else:
+		add_child(weld_section)
+
+# Секция параметров компонента Value (Bool / Int / String).
+# Тип и значение меняются и здесь, и из скриптов через script.parent.value.
+func _build_value_section():
+	value_section = VBoxContainer.new()
+	value_section.add_theme_constant_override("separation", 4)
+	value_section.add_child(_make_section_title("Value"))
+
+	var type_row = HBoxContainer.new()
+	var type_label = Label.new()
+	type_label.text = "Type"
+	type_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	type_row.add_child(type_label)
+	value_type_dd = OptionButton.new()
+	for t in ["Bool", "Int", "String"]:
+		value_type_dd.add_item(t)
+	value_type_dd.custom_minimum_size = Vector2(100, 24)
+	value_type_dd.item_selected.connect(_on_value_type_selected)
+	_style_option_button(value_type_dd)
+	type_row.add_child(value_type_dd)
+	value_section.add_child(type_row)
+
+	value_bool_row = HBoxContainer.new()
+	var bool_label = Label.new()
+	bool_label.text = "Value"
+	bool_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	value_bool_row.add_child(bool_label)
+	value_bool_chk = preload("res://SnapCheck.gd").new()
+	value_bool_chk.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	value_bool_row.add_child(value_bool_chk)
+	if value_bool_chk != null and value_bool_chk.has_signal("toggled"):
+		value_bool_chk.toggled.connect(_on_value_bool_toggled)
+	value_section.add_child(value_bool_row)
+
+	value_int_row = HBoxContainer.new()
+	var int_label = Label.new()
+	int_label.text = "Value"
+	int_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	value_int_row.add_child(int_label)
+	value_int_spin = SpinBox.new()
+	value_int_spin.min_value = -2147483648.0
+	value_int_spin.max_value = 2147483647.0
+	value_int_spin.step = 1.0
+	value_int_spin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	value_int_spin.value_changed.connect(_on_value_int_changed)
+	_style_spin(value_int_spin)
+	value_int_row.add_child(value_int_spin)
+	value_section.add_child(value_int_row)
+
+	value_string_row = HBoxContainer.new()
+	var str_label = Label.new()
+	str_label.text = "Value"
+	str_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	value_string_row.add_child(str_label)
+	value_string_edit = LineEdit.new()
+	value_string_edit.custom_minimum_size = Vector2(150, 24)
+	value_string_edit.set_meta("is_rename_field", true)
+	value_string_edit.add_theme_stylebox_override("normal", Stylesheet.line_edit_normal())
+	value_string_edit.add_theme_stylebox_override("focus", Stylesheet.line_edit_focus())
+	value_string_edit.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
+	value_string_edit.text_submitted.connect(_on_value_string_submitted)
+	value_string_edit.focus_exited.connect(func():
+		_on_value_string_submitted(value_string_edit.text))
+	value_string_row.add_child(value_string_edit)
+	value_section.add_child(value_string_row)
+
+	_set_value_editor_visible("Bool")
+	value_section.visible = false
+	if _props_box != null:
+		_props_box.add_child(value_section)
+	else:
+		add_child(value_section)
+
+func _set_value_editor_visible(kind: String) -> void:
+	if value_bool_row:
+		value_bool_row.visible = kind == "Bool"
+	if value_int_row:
+		value_int_row.visible = kind == "Int"
+	if value_string_row:
+		value_string_row.visible = kind == "String"
+
+# Ряд «C0/C1: имя выбранного блока [Pick]». Точка сварки выбирается только
+# кликом по объекту — вводить id вручную больше нельзя.
+func _make_block_ref_row(parent: VBoxContainer, caption: String,
+		field: String) -> Array:
+	var row = HBoxContainer.new()
+	var cap = Label.new()
+	cap.text = caption
+	row.add_child(cap)
+	var shown = Label.new()
+	shown.text = "—"
+	shown.add_theme_color_override("font_color", Color(0.7, 0.7, 0.7))
+	shown.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	shown.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	row.add_child(shown)
+	var btn = Button.new()
+	btn.text = "Pick"
+	btn.focus_mode = Control.FOCUS_NONE
+	btn.add_theme_stylebox_override("normal", Stylesheet.button_normal())
+	btn.add_theme_stylebox_override("hover", Stylesheet.button_hover())
+	btn.add_theme_stylebox_override("pressed", Stylesheet.button_pressed())
+	btn.add_theme_color_override("font_color", Stylesheet.BUTTON_TEXT)
+	btn.pressed.connect(_on_weld_pick.bind(field))
+	row.add_child(btn)
+	parent.add_child(row)
+	return [shown, btn]
 
 # Вспомогательный ряд «Имя : SnapCheck» для секций
 func _make_check_row(parent_box: VBoxContainer, caption: String) -> Control:
@@ -1371,6 +1808,7 @@ func show_lighting_props(time: float):
 	current_sound_id = ""
 	current_text_id = ""
 	current_click_id = ""
+	current_decal_id = ""
 	entity_mode = false
 	if entity_section:
 		entity_section.visible = false
@@ -1394,6 +1832,7 @@ func show_light_props(entity_id: String, data: Dictionary):
 	current_sound_id = ""
 	current_text_id = ""
 	current_click_id = ""
+	current_decal_id = ""
 	entity_mode = true
 	_hide_component_sections("")
 	if lighting_section:
@@ -1437,6 +1876,7 @@ func show_light_props(entity_id: String, data: Dictionary):
 func show_sound_props(entity_id: String, data: Dictionary):
 	current_entity_id = entity_id
 	current_sound_id = entity_id
+	current_decal_id = ""
 	entity_mode = true
 	_hide_component_sections("sound")
 	name_edit.text = str(data.get("Name", "Sound"))
@@ -1446,7 +1886,7 @@ func show_sound_props(entity_id: String, data: Dictionary):
 	entity_section.visible = true
 	_hide_primary_row()
 	_set_transform_sections_visible(false)
-	sound_path_edit.text = str(data.get("Path", ""))
+	sound_asset_edit.text = str(data.get("AssetId", ""))
 	sound_volume.set_value_no_signal(float(data.get("Volume", 1.0)))
 	sound_range.set_value_no_signal(float(data.get("Range", 30.0)))
 	if sound_enabled_chk is Control and sound_enabled_chk.has_method("set_checked"):
@@ -1463,6 +1903,7 @@ func show_sound_props(entity_id: String, data: Dictionary):
 func show_text_props(entity_id: String, data: Dictionary):
 	current_entity_id = entity_id
 	current_text_id = entity_id
+	current_decal_id = ""
 	entity_mode = true
 	_hide_component_sections("text")
 	name_edit.text = str(data.get("Name", "TextLabel"))
@@ -1517,6 +1958,7 @@ func show_text_props(entity_id: String, data: Dictionary):
 				str(data.get("BorderColor", "#000000")))
 		_set_button_color(text_border_color_btn, _text_border_color_value)
 	text_offset.set_value_no_signal(float(data.get("Offset", 0.1)))
+	text_rotation.set_value_no_signal(float(data.get("Rotation", 0.0)))
 	if text_visible_chk is Control and text_visible_chk.has_method("set_checked"):
 		text_visible_chk.set_checked(bool(data.get("Visible", true)))
 	elif "button_pressed" in text_visible_chk:
@@ -1527,6 +1969,7 @@ func show_text_props(entity_id: String, data: Dictionary):
 func show_click_props(entity_id: String, data: Dictionary):
 	current_entity_id = entity_id
 	current_click_id = entity_id
+	current_decal_id = ""
 	entity_mode = true
 	_hide_component_sections("click")
 	name_edit.text = str(data.get("Name", "ClickDetector"))
@@ -1551,6 +1994,176 @@ func show_click_props(entity_id: String, data: Dictionary):
 	click_maxdist.set_value_no_signal(float(data.get("MaxDistance", 50.0)))
 	click_section.visible = true
 
+# Показать свойства компонента Decal (сущность типа Decal)
+func show_decal_props(entity_id: String, data: Dictionary):
+	current_entity_id = entity_id
+	current_decal_id = entity_id
+	current_sound_id = ""
+	current_text_id = ""
+	current_click_id = ""
+	entity_mode = true
+	_hide_component_sections("decal")
+	name_edit.text = str(data.get("Name", "Decal"))
+	name_edit.editable = true
+	pick_btn.disabled = false
+	parent_label.text = _parent_name_for(str(data.get("ParentId", "")))
+	entity_section.visible = true
+	_hide_primary_row()
+	_set_transform_sections_visible(false)
+	decal_asset_edit.text = str(data.get("AssetId", ""))
+	var face_idx := ["Top", "Bottom", "Front", "Back", "Left", "Right"].find(
+			str(data.get("Face", "Front")))
+	decal_face_dd.select(face_idx if face_idx >= 0 else 2)
+	decal_size.set_value_no_signal(float(data.get("Size", 1.0)))
+	var stretch := bool(data.get("Stretch", true))
+	if decal_stretch_chk is Control and decal_stretch_chk.has_method("set_checked"):
+		decal_stretch_chk.set_checked(stretch)
+	elif "button_pressed" in decal_stretch_chk:
+		decal_stretch_chk.button_pressed = stretch
+	decal_transparency.set_value_no_signal(float(data.get("Transparency", 0.0)))
+	if decal_visible_chk is Control and decal_visible_chk.has_method("set_checked"):
+		decal_visible_chk.set_checked(bool(data.get("Visible", true)))
+	elif "button_pressed" in decal_visible_chk:
+		decal_visible_chk.button_pressed = bool(data.get("Visible", true))
+	decal_section.visible = true
+
+# Показать свойства компонента PhysicsMove (сущность типа PhysicsMove)
+func show_physicsmove_props(entity_id: String, data: Dictionary):
+	current_entity_id = entity_id
+	current_physicsmove_id = entity_id
+	entity_mode = true
+	_hide_component_sections("physicsmove")
+	name_edit.text = str(data.get("Name", "PhysicsMove"))
+	name_edit.editable = true
+	pick_btn.disabled = false
+	parent_label.text = _parent_name_for(str(data.get("ParentId", "")))
+	entity_section.visible = true
+	_hide_primary_row()
+	_set_transform_sections_visible(false)
+	var look = data.get("LookVector", {"x": 0.0, "y": 1.0, "z": 0.0})
+	var lx := 0.0
+	var ly := 1.0
+	var lz := 0.0
+	if look is Dictionary:
+		lx = float(look.get("x", look.get("X", 0.0)))
+		ly = float(look.get("y", look.get("Y", 1.0)))
+		lz = float(look.get("z", look.get("Z", 0.0)))
+	elif look is Vector3:
+		lx = look.x
+		ly = look.y
+		lz = look.z
+	pmove_look_x.set_value_no_signal(lx)
+	pmove_look_y.set_value_no_signal(ly)
+	pmove_look_z.set_value_no_signal(lz)
+	pmove_force.set_value_no_signal(float(data.get("Force", 50.0)))
+	pmove_speed.set_value_no_signal(float(data.get("Speed", 10.0)))
+	if pmove_enabled_chk is Control and pmove_enabled_chk.has_method("set_checked"):
+		pmove_enabled_chk.set_checked(bool(data.get("Enabled", true)))
+	if pmove_own_dir_chk is Control and pmove_own_dir_chk.has_method("set_checked"):
+		pmove_own_dir_chk.set_checked(bool(data.get("UseOwnDirection", false)))
+	if pmove_follow_rails_chk is Control and pmove_follow_rails_chk.has_method("set_checked"):
+		pmove_follow_rails_chk.set_checked(bool(data.get("FollowRails", false)))
+	if pmove_anti_gravity_chk is Control and pmove_anti_gravity_chk.has_method("set_checked"):
+		pmove_anti_gravity_chk.set_checked(bool(data.get("AntiGravity", false)))
+	if pmove_ignore_world_chk is Control and pmove_ignore_world_chk.has_method("set_checked"):
+		pmove_ignore_world_chk.set_checked(bool(data.get("IgnoreWorld", false)))
+	if pmove_align_dir_chk is Control and pmove_align_dir_chk.has_method("set_checked"):
+		pmove_align_dir_chk.set_checked(bool(data.get("AlignToDirection", false)))
+	physicsmove_section.visible = true
+
+# Показать свойства компонента Value (сущность типа Value).
+func show_value_props(entity_id: String, data: Dictionary):
+	current_entity_id = entity_id
+	current_value_id = entity_id
+	entity_mode = true
+	_hide_component_sections("value")
+	name_edit.text = str(data.get("Name", "Value"))
+	name_edit.editable = true
+	pick_btn.disabled = false
+	parent_label.text = _parent_name_for(str(data.get("ParentId", "")))
+	entity_section.visible = true
+	_hide_primary_row()
+	_set_transform_sections_visible(false)
+	_refresh_value_editors(data)
+	value_section.visible = true
+
+func _refresh_value_editors(data: Dictionary) -> void:
+	var t := str(data.get("ValueType", "Bool")).capitalize()
+	if t == "Integer" or t == "Number":
+		t = "Int"
+	if t == "Text":
+		t = "String"
+	if not ["Bool", "Int", "String"].has(t):
+		t = "Bool"
+	if value_type_dd:
+		var idx := ["Bool", "Int", "String"].find(t)
+		value_type_dd.select(idx if idx >= 0 else 0)
+	var v = data.get("Value", false)
+	if value_bool_chk:
+		var bv := false
+		if typeof(v) == TYPE_BOOL:
+			bv = v
+		elif typeof(v) == TYPE_INT or typeof(v) == TYPE_FLOAT:
+			bv = float(v) != 0.0
+		else:
+			bv = str(v).strip_edges().to_lower() in ["true", "1", "yes", "on"]
+		value_bool_chk.set_checked(bv)
+	if value_int_spin:
+		var iv := 0
+		if typeof(v) == TYPE_INT or typeof(v) == TYPE_FLOAT:
+			iv = int(v)
+		elif typeof(v) == TYPE_STRING and str(v).strip_edges().is_valid_int():
+			iv = int(str(v))
+		value_int_spin.set_value_no_signal(iv)
+	if value_string_edit:
+		value_string_edit.text = str(v)
+	_set_value_editor_visible(t)
+
+# Показать свойства компонента Weld (сущность типа Weld)
+func show_weld_props(entity_id: String, data: Dictionary):
+	current_entity_id = entity_id
+	current_weld_id = entity_id
+	entity_mode = true
+	_hide_component_sections("weld")
+	name_edit.text = str(data.get("Name", "Weld"))
+	name_edit.editable = true
+	pick_btn.disabled = false
+	parent_label.text = _parent_name_for(str(data.get("ParentId", "")))
+	entity_section.visible = true
+	_hide_primary_row()
+	_set_transform_sections_visible(false)
+	_set_weld_label(weld_c0_label, str(data.get("C0", "")))
+	_set_weld_label(weld_c1_label, str(data.get("C1", "")))
+	weld_section.visible = true
+
+# Подпись выбранной точки сварки: имя объекта вместо сырого id.
+func _set_weld_label(label: Label, id: String) -> void:
+	if label == null:
+		return
+	if id == "":
+		label.text = "—"
+		return
+	var shown := id
+	var gm = _game_main()
+	if gm and gm.has_method("get_object_name"):
+		var n := str(gm.get_object_name(id))
+		if n != "":
+			shown = n
+	label.text = shown
+
+func _game_main() -> Node:
+	if builder != null and builder.has_method("_get_game_main"):
+		return builder._get_game_main() as Node
+	return null
+
+# Результат выбора точки сварки (вызывается из EditorUIBuilder после клика).
+func apply_weld_pick(field: String, picked_id: String) -> void:
+	_apply_weld_prop(field, picked_id)
+	if field == "C0":
+		_set_weld_label(weld_c0_label, picked_id)
+	else:
+		_set_weld_label(weld_c1_label, picked_id)
+
 func _hide_component_sections(keep: String) -> void:
 	if lighting_section:
 		lighting_section.visible = false
@@ -1562,6 +2175,28 @@ func _hide_component_sections(keep: String) -> void:
 		text_section.visible = keep == "text"
 	if click_section:
 		click_section.visible = keep == "click"
+	if decal_section:
+		decal_section.visible = keep == "decal"
+	if physicsmove_section:
+		physicsmove_section.visible = keep == "physicsmove"
+	if weld_section:
+		weld_section.visible = keep == "weld"
+	if value_section:
+		value_section.visible = keep == "value"
+	if keep != "value":
+		current_value_id = ""
+	if keep != "sound":
+		current_sound_id = ""
+	if keep != "text":
+		current_text_id = ""
+	if keep != "click":
+		current_click_id = ""
+	if keep != "decal":
+		current_decal_id = ""
+	if keep != "physicsmove":
+		current_physicsmove_id = ""
+	if keep != "weld":
+		current_weld_id = ""
 
 # ---------- Sound: обработчики ----------
 
@@ -1572,8 +2207,13 @@ func _apply_sound_prop(prop: String, value):
 	if conn and conn.has_method("update_sound_property"):
 		conn.update_sound_property(current_sound_id, prop, value)
 
-func _on_sound_path_submitted(new_path: String):
-	_apply_sound_prop("Path", new_path.strip_edges())
+func _on_sound_asset_submitted(new_ref: String):
+	var ref := new_ref.strip_edges()
+	if ref != "" and AssetHelper.parse_id(ref) <= 0:
+		sound_asset_edit.text = ""
+		print("⚠️ Sound: AssetID must look like astid:123")
+		return
+	_apply_sound_prop("AssetId", ref)
 
 func _on_sound_volume_changed(v: float):
 	_apply_sound_prop("Volume", v)
@@ -1589,46 +2229,132 @@ func _on_sound_looped_toggled(on: bool):
 
 func _on_sound_play_pressed():
 	var conn = _resolve_connector()
-	if conn and conn.has_method("sound_play"):
-		conn.sound_play(current_sound_id)
+	if conn and conn.has_method("sound_preview"):
+		conn.sound_preview(current_sound_id)
 
 func _on_sound_stop_pressed():
 	var conn = _resolve_connector()
 	if conn and conn.has_method("sound_stop"):
 		conn.sound_stop(current_sound_id)
 
-# Выбор звукового файла: копируется в папку проекта, путь пишется в Path
-func _on_sound_browse():
-	var conn = _resolve_connector()
-	if conn == null:
+func _apply_decal_prop(prop: String, value):
+	if current_decal_id == "":
 		return
-	var gm: Object = null
-	if conn.has_method("get_game_main"):
-		gm = conn.get_game_main()
-	var dlg := FileDialog.new()
-	dlg.file_mode = FileDialog.FILE_MODE_OPEN_FILE
-	dlg.access = FileDialog.ACCESS_FILESYSTEM
-	dlg.add_filter("*.wav,*.ogg,*.mp3", "Sounds (wav/ogg/mp3)")
-	dlg.title = "Choose Sound"
-	dlg.use_native_dialog = true
-	add_child(dlg)
-	dlg.file_selected.connect(func(path: String):
-		var rel := ""
-		if gm != null and gm.has_method("import_sound_file"):
-			rel = str(gm.import_sound_file(path))
-		if rel == "":
-			# Импорт не удался: проект не сохранён (нет папки рядом с .mbproj)
-			# или выбран не wav/ogg/mp3. Подскажем в консоль и в поле.
-			var pp := ""
-			if gm != null and gm.has_method("get_project_path"):
-				pp = str(gm.get_project_path())
-			print("🔊 Sound import failed: format must be wav/ogg/mp3 and the ",
-					"project must be saved (Ctrl+S). Project path now: ", pp)
-			sound_path_edit.text = "— (import failed — save project first)"
-			return
-		_apply_sound_prop("Path", rel)
-		sound_path_edit.text = rel)
-	dlg.popup_centered(Vector2i(700, 480))
+	var conn = _resolve_connector()
+	if conn and conn.has_method("update_decal_property"):
+		conn.update_decal_property(current_decal_id, prop, value)
+
+func _on_decal_asset_submitted(new_ref: String):
+	var ref := new_ref.strip_edges()
+	if ref != "" and AssetHelper.parse_id(ref) <= 0:
+		decal_asset_edit.text = ""
+		print("⚠️ Decal: AssetID must look like astid:123")
+		return
+	_apply_decal_prop("AssetId", ref)
+
+func _on_decal_face_selected(idx: int):
+	var faces := ["Top", "Bottom", "Front", "Back", "Left", "Right"]
+	if idx >= 0 and idx < faces.size():
+		_apply_decal_prop("Face", faces[idx])
+
+func _on_decal_size_changed(v: float):
+	_apply_decal_prop("Size", v)
+
+func _on_decal_stretch_toggled(on: bool):
+	_apply_decal_prop("Stretch", on)
+
+func _on_decal_transparency_changed(v: float):
+	_apply_decal_prop("Transparency", v)
+
+func _on_decal_visible_toggled(on: bool):
+	_apply_decal_prop("Visible", on)
+
+# ---------- Value: обработчики ----------
+
+func _apply_value_prop(prop: String, value):
+	if current_value_id == "":
+		return
+	var conn = _resolve_connector()
+	if conn and conn.has_method("update_value_property"):
+		conn.update_value_property(current_value_id, prop, value)
+
+func _on_value_type_selected(idx: int):
+	if current_value_id == "":
+		return
+	var types := ["Bool", "Int", "String"]
+	if idx < 0 or idx >= types.size():
+		return
+	_apply_value_prop("ValueType", types[idx])
+	# После конвертации перечитываем значение из GameMain, чтобы поля
+	# показывали уже приведённый тип, а не старое значение.
+	var gm = _game_main()
+	if gm and gm.has_method("get_entity"):
+		_refresh_value_editors(gm.get_entity(current_value_id))
+
+func _on_value_bool_toggled(on: bool):
+	_apply_value_prop("Value", on)
+
+func _on_value_int_changed(value: float):
+	_apply_value_prop("Value", int(value))
+
+func _on_value_string_submitted(new_text: String):
+	_apply_value_prop("Value", new_text)
+
+# ---------- PhysicsMove: обработчики ----------
+
+func _apply_physicsmove_prop(prop: String, value):
+	if current_physicsmove_id == "":
+		return
+	var conn = _resolve_connector()
+	if conn and conn.has_method("update_physicsmove_property"):
+		conn.update_physicsmove_property(current_physicsmove_id, prop, value)
+
+func _on_pmove_look_changed(_value: float):
+	_apply_physicsmove_prop("LookVector", {
+		"x": pmove_look_x.value,
+		"y": pmove_look_y.value,
+		"z": pmove_look_z.value,
+	})
+
+func _on_pmove_force_changed(value: float):
+	_apply_physicsmove_prop("Force", value)
+
+func _on_pmove_speed_changed(value: float):
+	_apply_physicsmove_prop("Speed", value)
+
+func _on_pmove_enabled_toggled(on: bool):
+	_apply_physicsmove_prop("Enabled", on)
+
+func _on_pmove_own_dir_toggled(on: bool):
+	_apply_physicsmove_prop("UseOwnDirection", on)
+
+func _on_pmove_follow_rails_toggled(on: bool):
+	_apply_physicsmove_prop("FollowRails", on)
+
+func _on_pmove_anti_gravity_toggled(on: bool):
+	_apply_physicsmove_prop("AntiGravity", on)
+
+func _on_pmove_ignore_world_toggled(on: bool):
+	_apply_physicsmove_prop("IgnoreWorld", on)
+
+func _on_pmove_align_dir_toggled(on: bool):
+	_apply_physicsmove_prop("AlignToDirection", on)
+
+# ---------- Weld: обработчики ----------
+
+func _apply_weld_prop(prop: String, value):
+	if current_weld_id == "":
+		return
+	var conn = _resolve_connector()
+	if conn and conn.has_method("update_weld_property"):
+		conn.update_weld_property(current_weld_id, prop, value)
+
+# Кнопка Pick у C0/C1: переводим редактор в режим выбора блока.
+func _on_weld_pick(field: String) -> void:
+	if current_weld_id == "":
+		return
+	if builder != null and builder.has_method("_start_weld_pick"):
+		builder._start_weld_pick(current_weld_id, field)
 
 # ---------- TextLabel: обработчики ----------
 
@@ -1680,6 +2406,9 @@ func _on_text_border_color_changed(c: Color) -> void:
 
 func _on_text_offset_changed(v: float):
 	_apply_text_prop("Offset", v)
+
+func _on_text_rotation_changed(v: float):
+	_apply_text_prop("Rotation", v)
 
 func _on_text_visible_toggled(on: bool):
 	_apply_text_prop("Visible", on)
@@ -1789,6 +2518,9 @@ func show_entity_props(entity_id: String, name: String, parent_name: String):
 func show_block_props(block):
 	if block == null or not is_instance_valid(block):
 		return
+	_multi_active = false
+	_multi_ids = []
+	_multi_ref_block = null
 	var bid := str(block.get_meta("id", ""))
 	if bid != "":
 		_last_shown_id = bid
@@ -1806,8 +2538,47 @@ func show_block_props(block):
 	_hide_primary_row()
 	_populate(block)
 
-func _set_multi_mode(count: int):
-	if count > 1:
+# ids — список выбранных id (Array) либо, для совместимости, их количество.
+func _set_multi_mode(ids):
+	var list: Array = []
+	if ids is Array:
+		list = ids.duplicate()
+	else:
+		list = _current_multi_ids(int(ids))
+
+	var blocks := _resolve_multi_blocks(list)
+	if blocks.size() > 1:
+		_multi_active = true
+		_multi_ids = list.duplicate()
+		_multi_ref_block = blocks[0]
+		entity_mode = false
+		current_entity_id = ""
+		_hide_component_sections("")
+		if light_section:
+			light_section.visible = false
+		if lighting_section:
+			lighting_section.visible = false
+		_hide_primary_row()
+		_set_transform_sections_visible(true)
+		_set_enabled(true)
+		_populate_multi(blocks)
+		if entity_section:
+			entity_section.visible = true
+		if name_edit:
+			name_edit.text = str(blocks.size()) + " blocks selected"
+			name_edit.editable = false
+		if parent_label:
+			parent_label.text = ""
+		if pick_btn:
+			pick_btn.disabled = true
+		return
+
+	# Не блоки (свет/текст/сущности) или один объект — обычный режим.
+	_multi_active = false
+	_multi_ids = []
+	_multi_ref_block = null
+	if int(ids) > 1 if not ids is Array else list.size() > 1:
+		# Смешанный или нефигурный выбор: свойства не редактируем.
 		entity_mode = true
 		_hide_component_sections("")
 		if light_section:
@@ -1819,7 +2590,7 @@ func _set_multi_mode(count: int):
 			entity_section.visible = true
 		_hide_primary_row()
 		if name_edit:
-			name_edit.text = str(count) + " objects selected"
+			name_edit.text = str(list.size()) + " objects selected"
 			name_edit.editable = false
 		if parent_label:
 			parent_label.text = ""
@@ -1837,18 +2608,115 @@ func _set_multi_mode(count: int):
 		refresh_current()
 
 
-func _set_transform_sections_visible(v: bool):
-	for c in get_children():
-		if c == search_edit or c == _scroll:
+# Текущие id мультивыбора из коннектора (если пришло только число).
+func _current_multi_ids(count: int) -> Array:
+	var conn = _resolve_connector()
+	if conn and conn.has_method("get_multi_selection"):
+		return conn.get_multi_selection().duplicate()
+	return []
+
+
+# id -> реальные блоки. Сущности (Model/Group/Light/...) отбрасываются:
+# свойства нескольких объектов правим ТОЛЬКО у геометрических фигур.
+func _resolve_multi_blocks(ids: Array) -> Array:
+	var out: Array = []
+	var conn = _resolve_connector()
+	if conn == null:
+		return out
+	var gm = null
+	if conn.has_method("get_game_main"):
+		gm = conn.get_game_main()
+	# ОДИН индекс вместо O(N×M): при выделении сотен объектов каждый id
+	# искался полным перебором блоков и сущностей.
+	var by_id: Dictionary = {}
+	var entity_ids: Dictionary = {}
+	if gm != null and gm.has_method("get_entities"):
+		for e in gm.get_entities():
+			entity_ids[str(e.get("Id", ""))] = true
+	if conn.has_method("get_blocks"):
+		for b in conn.get_blocks():
+			if is_instance_valid(b) and b.has_meta("id"):
+				by_id[str(b.get_meta("id"))] = b
+	for raw in ids:
+		var sid := str(raw)
+		if sid == "" or sid.begins_with("E:"):
 			continue
-		if c == entity_section or c == lighting_section or c == light_section \
-				or c == sound_section or c == text_section or c == click_section:
+		if entity_ids.has(sid):
+			continue
+		var block = by_id.get(sid)
+		if block is MeshInstance3D and is_instance_valid(block):
+			out.append(block)
+		else:
+			# Хотя бы один не-блок — мультиредактирование запрещено.
+			return []
+	return out
+
+
+# Заполнить поля по первому блоку, но не трогая строку Name (там счётчик).
+func _populate_multi(blocks: Array) -> void:
+	var block: MeshInstance3D = blocks[0]
+	_last_shown_id = ""
+	var mat = null
+	if block is MeshInstance3D:
+		mat = block.get_surface_override_material(0)
+	if mat == null and block.mesh and block.mesh.get_surface_count() > 0:
+		mat = block.mesh.surface_get_material(0)
+	var color_val := Color.WHITE
+	var transp_val := 0.0
+	if block.has_meta("color"):
+		color_val = Color(str(block.get_meta("color")))
+	if block.has_meta("transparency"):
+		transp_val = float(block.get_meta("transparency"))
+	if mat is StandardMaterial3D:
+		if not block.has_meta("color"):
+			color_val = (mat as StandardMaterial3D).albedo_color
+		if not block.has_meta("transparency"):
+			transp_val = 1.0 - (mat as StandardMaterial3D).albedo_color.a
+	_set_color_button_color(color_val)
+	transp_spin.set_value_no_signal(transp_val)
+	pos_x.set_value_no_signal(block.position.x)
+	pos_y.set_value_no_signal(block.position.y)
+	pos_z.set_value_no_signal(block.position.z)
+	size_x.set_value_no_signal(block.scale.x)
+	size_y.set_value_no_signal(block.scale.y)
+	size_z.set_value_no_signal(block.scale.z)
+	rot_x.set_value_no_signal(rad_to_deg(block.rotation.x))
+	rot_y.set_value_no_signal(rad_to_deg(block.rotation.y))
+	rot_z.set_value_no_signal(rad_to_deg(block.rotation.z))
+	var mat_idx := Materials.LIST.find(str(block.get_meta("material", "Plastic")))
+	if mat_idx < 0:
+		mat_idx = 0
+	material_dd.select(mat_idx)
+	if anchored_check:
+		anchored_check.set_checked(bool(block.get_meta("anchored", true)))
+	if can_collide_check:
+		can_collide_check.set_checked(bool(block.get_meta("can_collide", true)))
+	if locked_check:
+		locked_check.set_checked(bool(block.get_meta("locked", false)))
+	if sculpture_use_single_color_check:
+		var is_sculpture := str(block.get_meta("type", "")) == "Sculpture"
+		sculpture_use_single_color_check.visible = is_sculpture
+		if sculpture_use_single_color_check.has_method("set_checked"):
+			sculpture_use_single_color_check.set_checked(bool(block.get_meta("sculpture_use_single_color", false)))
+
+
+func _set_transform_sections_visible(v: bool):
+	# Секции компонентов (Light/Sound/Text/Click/Decal/PhysicsMove/Weld)
+	# управляются ТОЛЬКО через _hide_component_sections(). Если их не
+	# исключить, _populate() снова включает их после выбора блока —
+	# и в свойствах обычного блока остаются чужие поля.
+	var keep_always := [entity_section, lighting_section, light_section,
+			sound_section, text_section, click_section, decal_section,
+			physicsmove_section, weld_section, value_section]
+	for c in get_children():
+		if c == _scroll:
+			continue
+		if c in keep_always:
 			continue
 		c.visible = v
 	if _props_box != null:
 		for c in _props_box.get_children():
-			if c == entity_section or c == lighting_section or c == light_section \
-					or c == sound_section or c == text_section or c == click_section:
+			if c in keep_always:
 				continue
 			if c is Label and c.text in ["Appearance", "Position", "Size", "Rotation"]:
 				c.visible = v
@@ -1912,7 +2780,7 @@ func _update_primary_row(data: Dictionary) -> void:
 		# PrimaryPart по умолчанию НЕ задан — действия идут через центр
 		# модели. Раньше здесь писалось «(авто: первый блок)», но fallback
 		# на первый блок убран: центр считается по габаритам всех блоков.
-		primary_label.text = "—  (центр модели)"
+		primary_label.text = "—  (model center)"
 	else:
 		# Показываем ИМЯ блока, а не его id — так понятнее
 		var shown := pid
@@ -1929,52 +2797,3 @@ func _update_primary_row(data: Dictionary) -> void:
 func _hide_primary_row() -> void:
 	if primary_row != null:
 		primary_row.visible = false
-
-
-func _on_search_changed(query: String) -> void:
-	var q := query.strip_edges().to_lower()
-	_filter_container_children(_props_box, q)
-
-func _filter_container_children(container: Control, q: String) -> bool:
-	if container == null:
-		return false
-	var any_visible := false
-	for child in container.get_children():
-		if not (child is Control):
-			continue
-		var c := child as Control
-		if c == search_edit or c == _scroll:
-			continue
-		
-		if c is VBoxContainer or c is HBoxContainer:
-			var matched: bool = _node_matches_query(c, q)
-			var children_matched: bool = _filter_container_children(c, q)
-			c.visible = (q == "" or matched or children_matched)
-			if c.visible:
-				any_visible = true
-		elif c is Label:
-			var matched: bool = (q == "" or (c as Label).text.to_lower().contains(q))
-			c.visible = matched
-			if matched:
-				any_visible = true
-		else:
-			c.visible = (q == "" or _node_matches_query(c, q))
-			if c.visible:
-				any_visible = true
-	return any_visible
-
-func _node_matches_query(node: Node, q: String) -> bool:
-	if q == "":
-		return true
-	var stack := [node]
-	while not stack.is_empty():
-		var n = stack.pop_back()
-		if n is Label and n.text.to_lower().contains(q):
-			return true
-		if n is Button and n.text.to_lower().contains(q):
-			return true
-		if n is LineEdit and (n.text.to_lower().contains(q) or n.placeholder_text.to_lower().contains(q)):
-			return true
-		for ch in n.get_children():
-			stack.append(ch)
-	return false

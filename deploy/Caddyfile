@@ -1,0 +1,25 @@
+# Caddy для MisBlocks: HTTPS для сайта и API.
+#
+# 1. Замените домен, если он другой.
+# 2. Скопируйте файл на сервер:
+#      sudo cp Caddyfile /etc/caddy/Caddyfile
+#      sudo systemctl reload caddy
+#
+# Caddy сам получит сертификат Let's Encrypt и будет продлевать его.
+# API слушает только localhost:3000 — наружу торчит лишь 80/443.
+
+misblocks.ru, www.misblocks.ru {
+	encode zstd gzip
+
+	# API и всё остальное — на бэкенд.
+	reverse_proxy 127.0.0.1:3000
+
+	# Заголовки безопасности (по желанию).
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	# Логи — в journald: journalctl -u caddy -f
+}

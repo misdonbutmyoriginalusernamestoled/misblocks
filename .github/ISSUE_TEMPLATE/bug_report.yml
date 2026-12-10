@@ -1,0 +1,59 @@
+name: Bug report
+description: Report a problem in the editor, client or scripting runtime
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please remove tokens, passwords and personal
+        data from logs before posting. Security issues should go through the
+        private process described in SECURITY.md.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MisBlocks build and Godot version
+      placeholder: "0.7 client-b154 / Godot 4.7.2"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      placeholder: "Windows 11, Linux, macOS, Android 14 ..."
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Editor/client output around the failure. Remove secrets.
+      render: text
+  - type: textarea
+    id: content
+    attributes:
+      label: Minimal project or script
+      description: If the bug depends on a world or MisLua script, attach a minimal reproduction.

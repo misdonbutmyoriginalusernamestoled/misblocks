@@ -8,6 +8,8 @@ class_name MisLuaRuntime
 
 # Все компоненты ядра - глобальные классы (class_name), preload не нужен
 
+const MAX_LOG_CHARS := 262144
+
 # {"id": String, "vm": MisLuaVM, "state": "active"|"waiting"|"done"|"error", "wake": float}
 var entries: Array = []
 var log_text := ""
@@ -41,9 +43,162 @@ func make_globals(extra: Dictionary = {}) -> Dictionary:
 		# передаёт живой узел через extra_globals), а без него все вызовы
 		# безвредно возвращают false — скрипт не падает.
 		"daycycle": MisLuaAPI.create_daycycle(null),
+		# Математика для скриптов движения: Roblox-стиль math.sin/cos/pi.
+		"math": {
+			"pi": PI,
+			"sin": Callable(self, "_math_sin"),
+			"cos": Callable(self, "_math_cos"),
+			"tan": Callable(self, "_math_tan"),
+			"atan2": Callable(self, "_math_atan2"),
+			"sqrt": Callable(self, "_math_sqrt"),
+			"abs": Callable(self, "_math_abs"),
+			"floor": Callable(self, "_math_floor"),
+			"ceil": Callable(self, "_math_ceil"),
+			"min": Callable(self, "_math_min"),
+			"max": Callable(self, "_math_max"),
+			"rad": Callable(self, "_math_rad"),
+			"deg": Callable(self, "_math_deg"),
+			"random": Callable(self, "_math_random"),
+		},
+		# Строки в Roblox-стиле: string.find/sub/upper/lower/len/rep/format.
+		# string.find ищет ПОДСТРОКУ (без Lua-шаблонов) и возвращает 1-индекс
+		# или nil — этого достаточно для `if string.find(name, "Door") then`.
+		"string": {
+			"find": Callable(self, "_string_find"),
+			"sub": Callable(self, "_string_sub"),
+			"upper": Callable(self, "_string_upper"),
+			"lower": Callable(self, "_string_lower"),
+			"len": Callable(self, "_string_len"),
+			"rep": Callable(self, "_string_rep"),
+			"reverse": Callable(self, "_string_reverse"),
+			"format": Callable(self, "_string_format"),
+		},
 	}
 	g.merge(extra, true)
 	return g
+
+func _math_sin(x) -> float:
+	return sin(float(x))
+
+func _math_cos(x) -> float:
+	return cos(float(x))
+
+func _math_tan(x) -> float:
+	return tan(float(x))
+
+func _math_atan2(y, x) -> float:
+	return atan2(float(y), float(x))
+
+func _math_sqrt(x) -> float:
+	return sqrt(maxf(0.0, float(x)))
+
+func _math_abs(x) -> float:
+	return absf(float(x))
+
+func _math_floor(x) -> float:
+	return floor(float(x))
+
+func _math_ceil(x) -> float:
+	return ceil(float(x))
+
+func _math_min(a, b) -> float:
+	return minf(float(a), float(b))
+
+func _math_max(a, b) -> float:
+	return maxf(float(a), float(b))
+
+func _math_rad(d) -> float:
+	return deg_to_rad(float(d))
+
+func _math_deg(r) -> float:
+	return rad_to_deg(float(r))
+
+func _math_random(a = null, b = null) -> float:
+	if a == null:
+		return randf()
+	if b == null:
+		return randf() * float(a)
+	return float(a) + randf() * (float(b) - float(a))
+
+# ---------------------------------------------------------------- string
+
+func _string_find(s, needle, init = null, _plain = null):
+	var hay := str(s)
+	var nd := str(needle)
+	var from := 0
+	if init != null:
+		from = maxi(0, int(init) - 1)
+	if from > hay.length():
+		return null
+	var idx := hay.find(nd, from)
+	return idx + 1 if idx >= 0 else null
+
+func _string_sub(s, i, j = null):
+	var text := str(s)
+	var n := text.length()
+	var start := int(i) if i != null else 1
+	var stop := int(j) if j != null else n
+	# Отрицательные индексы в Lua считаются с конца (-1 = последний символ).
+	if start < 0:
+		start = n + start + 1
+	if stop < 0:
+		stop = n + stop + 1
+	start = clampi(start, 1, n)
+	stop = clampi(stop, 0, n)
+	if stop < start:
+		return ""
+	return text.substr(start - 1, stop - start + 1)
+
+func _string_upper(s) -> String:
+	return str(s).to_upper()
+
+func _string_lower(s) -> String:
+	return str(s).to_lower()
+
+func _string_len(s) -> int:
+	return str(s).length()
+
+func _string_rep(s, count) -> String:
+	return str(s).repeat(maxi(0, int(count)))
+
+func _string_reverse(s) -> String:
+	var text := str(s)
+	var out := ""
+	for i in range(text.length() - 1, -1, -1):
+		out += text[i]
+	return out
+
+# Мини-формат: %s, %d, %i, %f, %x, %% — остальное выводится как есть.
+func _string_format(fmt, a = null, b = null, c = null, d = null) -> String:
+	var args: Array = [a, b, c, d]
+	var text := str(fmt)
+	var out := ""
+	var ai := 0
+	var i := 0
+	while i < text.length():
+		var ch := text[i]
+		if ch != "%" or i + 1 >= text.length():
+			out += ch
+			i += 1
+			continue
+		var spec := text[i + 1]
+		if spec == "%":
+			out += "%"
+			i += 2
+			continue
+		var value = args[ai] if ai < args.size() else null
+		match spec:
+			"d", "i":
+				out += str(int(value)) if value != null else "0"
+			"f":
+				out += ("%.6f" % float(value)) if value != null else "0.000000"
+			"x":
+				out += ("%x" % int(value)) if value != null else "0"
+			"s", _:
+				out += str(value) if value != null else "nil"
+		ai += 1
+		i += 2
+	return out
 
 # ---------------------------------------------------------------- запуск
 
@@ -62,6 +217,16 @@ func run_script(script_id: String, source: String, extra_globals: Dictionary = {
 	if cres.has("error"):
 		return {"error": cres["error"], "line": 0}
 	var globals := make_globals(extra_globals)
+	# Корень мира: world / workspace / game. Скрипт видит не только своего
+	# родителя, но и всё дерево мира (FindFirstChild/GetChildren).
+	var world_host = extra_globals.get("host", null)
+	if world_host != null and typeof(world_host) == TYPE_OBJECT:
+		var world = MisLuaAPI.create_world_target(world_host)
+		globals["world"] = world
+		globals["workspace"] = world
+		globals["game"] = world
+	# Служебный ключ не должен быть виден как глобал.
+	globals.erase("host")
 	# Глобальный объект `script` (Roblox-стиль): Name / Id / parent-блок.
 	# Вызывающий может передать в extra {"script": {name, parent_id, parent_block}}.
 	var script_info: Dictionary = {}
@@ -98,6 +263,12 @@ func emit_event(parent_id: String, handler: String, args: Array = []) -> int:
 	for e in entries:
 		if str(e.get("parent_id", "")) != parent_id:
 			continue
+		# НЕ НАКАПЛИВАЕМ события: если обработчик уже выполняется (например,
+		# PlayerTouch с циклом окончания), повторный вызов из периодического
+		# касания создал бы вторую копию и урон шёл бы лавиной.
+		if e["vm"].has_active_handler(handler):
+			n += 1
+			continue
 		if e["vm"].call_function(handler, args):
 			n += 1
 	return n
@@ -105,6 +276,10 @@ func emit_event(parent_id: String, handler: String, args: Array = []) -> int:
 # Удалить все запущенные скрипты
 func stop_all():
 	entries.clear()
+	clear_log()
+
+func clear_log():
+	log_text = ""
 
 func active_count() -> int:
 	var n := 0
@@ -154,6 +329,8 @@ func process_frame(delta: float):
 
 func _log(text: String):
 	log_text += text + "\n"
+	if log_text.length() > MAX_LOG_CHARS:
+		log_text = log_text.substr(log_text.length() - MAX_LOG_CHARS)
 	if on_log.is_valid():
 		on_log.call(text)
 
@@ -206,6 +383,9 @@ func _pairs(t) -> Dictionary:
 	var keys: Array = []
 	if t is Dictionary:
 		keys = t.keys()
+	elif t is Array:
+		for i in t.size():
+			keys.append(i + 1)
 	return {"kind": "pairs_iter", "t": t, "keys": keys, "i": 0}
 
 func _ipairs(t) -> Dictionary:
@@ -215,4 +395,7 @@ func _ipairs(t) -> Dictionary:
 		while t.has(i):
 			keys.append(i)
 			i += 1
+	elif t is Array:
+		for j in t.size():
+			keys.append(j + 1)
 	return {"kind": "pairs_iter", "t": t, "keys": keys, "i": 0}

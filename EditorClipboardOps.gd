@@ -7,6 +7,8 @@ var builder: Node = null
 
 var picking_parent_for: String = ""
 var picking_primary_for: String = ""
+var picking_weld_for: String = ""
+var picking_weld_field: String = ""
 
 func _init(p_builder: Node = null) -> void:
 	builder = p_builder
@@ -86,9 +88,6 @@ func on_block_duplicate(block_id: String, at_original: bool) -> void:
 		conn.duplicate_block(block_id, at_original)
 		if builder != null:
 			builder._finish_undo()
-			builder._refresh_entities_in_explorer()
-			builder._update_explorer_blocks()
-			builder._refresh_scripts_in_explorer()
 			if builder.my_explorer and builder.my_explorer.has_method("focus_object"):
 				var sel_conn = _ensure_connector()
 				if sel_conn and sel_conn.has_method("get_selected_id"):
@@ -116,7 +115,14 @@ func on_group_pressed() -> void:
 	if ids.is_empty():
 		print("No blocks to group — select blocks first")
 		return
+	# Группировка — полноценное изменение мира: без шага истории Ctrl+Z
+	# после неё откатывал ПРЕДЫДУЩЕЕ действие (например, создание модели
+	# до группировки), и модель выглядела «разгруппированной».
+	if builder.has_method("_push_undo"):
+		builder._push_undo("group")
 	var gid: String = gm.group_blocks(ids)
+	if builder.has_method("_finish_undo"):
+		builder._finish_undo()
 	builder._refresh_entities_in_explorer()
 	builder._update_explorer_blocks()
 	if gid != "":
@@ -131,7 +137,11 @@ func on_group_to_folder() -> void:
 	if gm == null or not gm.has_method("group_to_folder") or builder == null:
 		return
 	var eid := selected_entity_id()
+	if builder.has_method("_push_undo"):
+		builder._push_undo("group to folder")
 	var fid: String = gm.group_to_folder(eid)
+	if builder.has_method("_finish_undo"):
+		builder._finish_undo()
 	builder._refresh_entities_in_explorer()
 	builder._update_explorer_blocks()
 	if fid != "":
@@ -145,17 +155,85 @@ func on_ungroup_pressed() -> void:
 	if builder != null and builder.has_method("_on_entity_ungroup"):
 		builder._on_entity_ungroup(eid)
 
+# Pick-режимы взаимоисключающие: начатый выбор сбрасывает остальные,
+# иначе клик мог попасть в ранее активный режим.
+func _clear_other_picks(keep: String) -> void:
+	if keep != "parent":
+		picking_parent_for = ""
+		if builder != null:
+			builder._picking_parent_for = ""
+	if keep != "primary":
+		picking_primary_for = ""
+		if builder != null:
+			builder._picking_primary_for = ""
+	if keep != "weld":
+		picking_weld_for = ""
+		picking_weld_field = ""
+		if builder != null:
+			builder._picking_weld_for = ""
+			builder._picking_weld_field = ""
+
 func start_parent_pick(target_id: String) -> void:
+	_clear_other_picks("parent")
 	picking_parent_for = target_id
 	if builder != null:
 		builder._picking_parent_for = target_id
 	print("👆 Click the object to become the parent (Esc — cancel)")
 
 func start_primary_pick(entity_id: String) -> void:
+	_clear_other_picks("primary")
 	picking_primary_for = entity_id
 	if builder != null:
 		builder._picking_primary_for = entity_id
 	print("👆 Click a block of THIS model to make it the PrimaryPart (Esc - cancel)")
+
+# Выбор точки сварки (C0/C1) — тот же режим, что и выбор родителя:
+# кнопка Pick включает ожидание клика по объекту, клик в Explorer или
+# в 3D-вьюпорте применяет выбор, Esc отменяет.
+func start_weld_pick(entity_id: String, field: String) -> void:
+	_clear_other_picks("weld")
+	picking_weld_for = entity_id
+	picking_weld_field = field
+	if builder != null:
+		builder._picking_weld_for = entity_id
+		builder._picking_weld_field = field
+	print("👆 Click a block to set Weld ", field, " (Esc — cancel)")
+
+func finish_weld_pick(picked_id: String) -> void:
+	if picking_weld_for == "":
+		return
+	var gm = _get_game_main()
+	var block_id := picked_id
+	# Если кликнули по модели — сохраняем id МОДЕЛИ, а не первого блока:
+	# Weld сам сварит все её блоки в один жёсткий кластер. Раньше здесь
+	# брался members[0], поэтому у модели приваривалась только одна деталь,
+	# а остальные проваливались друг в друга.
+	if gm and gm.has_method("get_entity"):
+		var ent: Dictionary = gm.get_entity(picked_id)
+		if not ent.is_empty():
+			var members: Array = gm.get_entity_member_ids(picked_id) if gm.has_method("get_entity_member_ids") else []
+			if members.is_empty():
+				print("⚠️ Weld: choose a block or a model that contains blocks")
+				return
+	var field := picking_weld_field
+	var weld_id := picking_weld_for
+	picking_weld_for = ""
+	picking_weld_field = ""
+	if builder != null:
+		builder._picking_weld_for = ""
+		builder._picking_weld_field = ""
+		# Назначение C0/C1 меняет физику сборки — это тоже шаг истории.
+		if builder.has_method("_push_undo"):
+			builder._push_undo("weld")
+		if builder.properties_panel and builder.properties_panel.has_method("apply_weld_pick"):
+			builder.properties_panel.apply_weld_pick(field, block_id)
+		elif gm and gm.has_method("update_weld_property"):
+			gm.update_weld_property(weld_id, field, block_id)
+		if builder.has_method("_finish_undo"):
+			builder._finish_undo()
+		return
+	if gm and gm.has_method("update_weld_property"):
+		gm.update_weld_property(weld_id, field, block_id)
 
 func finish_primary_pick(picked_id: String) -> void:
 	if picking_primary_for == "":
@@ -195,9 +273,15 @@ func cancel_picks() -> void:
 	if picking_primary_for != "":
 		print("🚫 PrimaryPart pick cancelled")
 		picking_primary_for = ""
+	if picking_weld_for != "":
+		print("🚫 Weld pick cancelled")
+		picking_weld_for = ""
+		picking_weld_field = ""
 	if builder != null:
 		builder._picking_parent_for = ""
 		builder._picking_primary_for = ""
+		builder._picking_weld_for = ""
+		builder._picking_weld_field = ""
 
 # ==================== ОПЕРАЦИИ НАД МОДЕЛЯМИ И ВЫДЕЛЕНИЕМ ====================
 

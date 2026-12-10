@@ -50,22 +50,165 @@ func _properties() -> Node:
 
 # --- id выделения ---
 
+# id сущности, если в Explorer выделена САМА сущность (модель, папка или
+# компонент вроде Light/Weld/Script-parent). "" — если выделен блок/скрипт.
+#
+# Explorer — главный источник правды для горячих клавиш: он знает ТИП
+# каждой выбранной строки. Без этой проверки Ctrl+D по компоненту или по
+# модели смотрел на последний блок в 3D и дублировал/удалял не тот объект.
+func _explorer_selected_entity() -> String:
+	if ui == null:
+		return ""
+	var ex = ui.get("my_explorer")
+	if ex == null or not is_instance_valid(ex) or not ex.has_method("selected_delete_targets"):
+		return ""
+	var targets: Array = ex.selected_delete_targets()
+	if targets.size() != 1:
+		return ""
+	var t: Dictionary = targets[0]
+	if str(t.get("type", "")) != "entity":
+		return ""
+	return str(t.get("id", ""))
+
+# Блоки, ЯВНО выделенные в Explorer (строки блоков). Нужно для Ctrl+C/X/D:
+# если пользователь ткнул в блок внутри модели, операция должна работать
+# с этим блоком, а не подниматься до модели (Whole Model влияет на клики
+# во вьюпорте, но не на выбор конкретной строки в дереве).
+# Если среди выбранных есть сущность или скрипт — возвращаем []: ими
+# занимаются *_model / операция со скриптом.
+func selected_block_ids() -> Array:
+	if ui == null:
+		return []
+	var ex = ui.get("my_explorer")
+	if ex == null or not is_instance_valid(ex) or not ex.has_method("selected_delete_targets"):
+		return []
+	var targets: Array = ex.selected_delete_targets()
+	if targets.is_empty():
+		return []
+	var ids: Array = []
+	for t in targets:
+		var d: Dictionary = t
+		if str(d.get("type", "")) != "block":
+			return []
+		var bid := str(d.get("id", ""))
+		if bid == "":
+			return []
+		ids.append(bid)
+	return ids
+
 # id сущности Model/Group, если выделена она сама или её блок. "" — иначе.
 func selected_entity_id() -> String:
 	var conn := _connector()
 	var gm := _game_main()
 	if conn == null or gm == null:
 		return ""
+	# 1) Явно выделенная в Explorer сущность (включая компоненты).
+	var ex_eid := _explorer_selected_entity()
+	if ex_eid != "":
+		return ex_eid
+	# 1b) Явно выделенный в Explorer БЛОК.
+	#    Whole Model выключен — работаем с блоком (""), даже если в 3D
+	#      последним был выбран какой-то блок модели;
+	#    Whole Model включён — поднимаемся к ближайшей модели.
+	var ex_blocks: Array = selected_block_ids()
+	if not ex_blocks.is_empty():
+		if not bool(conn.get("select_whole_model")):
+			return ""
+		var bid0 := str(ex_blocks[0])
+		if gm.has_method("get_nearest_entity_id"):
+			var near := str(gm.get_nearest_entity_id(bid0))
+			if near != "":
+				return near
+		return ""
 	var sel := str(conn.get_selected_id())
 	if sel == "":
 		return ""
 	if gm.has_method("get_entity") and not gm.get_entity(sel).is_empty():
 		return sel
+	# 2) В 3D выбран блок. Сущностью он считается ТОЛЬКО при выборе всей
+	#    модели (Whole Model / выделены все члены). Иначе Ctrl+C/X/D по
+	#    блоку при выключенном Whole Model дублировал всю модель.
 	if gm.has_method("get_root_entity_id"):
-		var root := str(gm.get_root_entity_id(sel))
-		if root != "":
-			return root
+		var whole := false
+		if conn.has_method("is_whole_model_selection"):
+			whole = bool(conn.is_whole_model_selection(sel))
+		if whole:
+			var root := str(gm.get_root_entity_id(sel))
+			if root != "":
+				return root
 	return ""
+
+func selected_entity_ids() -> Array:
+	if ui == null:
+		return []
+	var targets: Array = []
+	var only_blocks := true
+	var ex = ui.get("my_explorer")
+	if ex != null and is_instance_valid(ex) and ex.has_method("selected_delete_targets"):
+		targets = ex.selected_delete_targets()
+		var out: Array = []
+		for t in targets:
+			var d: Dictionary = t
+			var ttype := str(d.get("type", ""))
+			if ttype != "entity":
+				only_blocks = only_blocks and ttype == "block"
+				continue
+			var eid := str(d.get("id", ""))
+			if eid == "":
+				return []
+			if not out.has(eid):
+				out.append(eid)
+		if not out.is_empty():
+			return out
+	if only_blocks:
+		var conn := _connector()
+		var gm := _game_main()
+		if conn != null and gm != null \
+				and conn.has_method("is_whole_model_selection") \
+				and conn.has_method("get_selected_id"):
+			var sel := str(conn.get_selected_id())
+			if sel != "" and bool(conn.is_whole_model_selection(sel)):
+				var root := ""
+				if gm.has_method("get_root_entity_id"):
+					root = str(gm.get_root_entity_id(sel))
+				elif gm.has_method("_is_entity_id") and bool(gm._is_entity_id(sel)):
+					root = sel
+				if root != "":
+					return [root]
+	var single := selected_entity_id()
+	if single != "":
+		return [single]
+	return []
+
+func duplicate_models(entity_ids: Array) -> void:
+	var gm = _game_main()
+	if gm == null or not gm.has_method("duplicate_entity"):
+		return
+	var new_ids: Array = []
+	for raw in entity_ids:
+		var eid := str(raw)
+		if eid == "":
+			continue
+		var new_id := str(gm.duplicate_entity(eid, true))
+		if new_id != "":
+			new_ids.append(new_id)
+	if new_ids.is_empty():
+		return
+	_refresh()
+	var member_ids: Array = []
+	if gm.has_method("get_entity_member_ids"):
+		for nid in new_ids:
+			for mid in gm.get_entity_member_ids(nid):
+				var bid := str(mid)
+				if not member_ids.has(bid):
+					member_ids.append(bid)
+	var conn = _connector()
+	if conn != null and conn.has_method("set_multi_selection") and not member_ids.is_empty():
+		conn.set_multi_selection(member_ids)
+		if conn.has_method("refresh_tool_handles"):
+			conn.refresh_tool_handles()
+	elif ui != null and ui.has_method("_on_entity_selected"):
+		ui._on_entity_selected.call_deferred(new_ids[0])
 
 # Все id выделения: одиночный блок или весь мультивыбор.
 # Модели сюда попадать не должны — их обрабатывают *_model функции.
@@ -97,12 +240,64 @@ func paste_model() -> void:
 	var gm = _game_main()
 	if gm == null or not gm.has_method("paste_entity_from_clipboard"):
 		return
-	var new_id: String = gm.paste_entity_from_clipboard()
+	# Компоненту (TextLabel/Decal/...) нужен конкретный блок. Берём текущее
+	# выделение: так вторая подпись ставится на выбранный блок, а не поверх
+	# прежней грани.
+	var target := ""
+	if gm.has_method("is_component_clipboard") and bool(gm.is_component_clipboard()):
+		target = _paste_target_block()
+	var new_id: String = gm.paste_entity_from_clipboard(target)
 	if new_id == "":
 		return
 	_refresh()
 	if ui != null and ui.has_method("_on_entity_selected"):
 		ui._on_entity_selected(new_id)
+
+# Блок, на который следует повесить вставляемый компонент. Источники:
+# выделенный блок в Explorer, выделенный блок в 3D, либо родитель/член
+# выделенной сущности. "" — если подходящего блока нет.
+func _paste_target_block() -> String:
+	var gm = _game_main()
+	if gm == null:
+		return ""
+	if ui != null:
+		var ex = ui.get("my_explorer")
+		if ex != null and is_instance_valid(ex) and ex.has_method("selected_delete_targets"):
+			var targets: Array = ex.selected_delete_targets()
+			if targets.size() == 1:
+				var t: Dictionary = targets[0]
+				if str(t.get("type", "")) == "block":
+					return str(t.get("id", ""))
+				if str(t.get("type", "")) == "entity":
+					var block := _entity_component_block(gm, str(t.get("id", "")))
+					if block != "":
+						return block
+	var conn = _connector()
+	if conn and conn.has_method("get_selected_id"):
+		var sel := str(conn.get_selected_id())
+		if sel != "" and gm.has_method("get_block_by_id") and gm.get_block_by_id(sel) != null:
+			return sel
+	return ""
+
+# Блок, к которому можно прикрепить компонент: сам блок, ParentId компонента
+# или PrimaryPart/первый блок модели.
+func _entity_component_block(gm, eid: String) -> String:
+	if eid == "" or not gm.has_method("get_entity"):
+		return ""
+	var ent = gm.get_entity(eid)
+	if not (ent is Dictionary) or (ent as Dictionary).is_empty():
+		return ""
+	var etype := str(ent.get("Type", ""))
+	if gm.has_method("_component_needs_block") and bool(gm._component_needs_block(etype)):
+		return str(ent.get("ParentId", ""))
+	var pp := str(ent.get("PrimaryPart", ""))
+	if pp != "" and gm.has_method("get_block_by_id") and gm.get_block_by_id(pp) != null:
+		return pp
+	if gm.has_method("get_direct_entity_member_ids"):
+		var members: Array = gm.get_direct_entity_member_ids(eid)
+		if not members.is_empty():
+			return str(members[0])
+	return ""
 
 func cut_model(entity_id: String) -> void:
 	copy_model(entity_id)
@@ -127,50 +322,51 @@ func has_block_in_clipboard() -> bool:
 
 # --- блоки ---
 
-func copy_selection(primary_id: String) -> void:
+func copy_selection(primary_id: String, ids_override: Array = []) -> void:
 	var conn = _connector()
 	if conn == null:
 		return
-	var ids := selection_ids(primary_id)
+	var ids: Array = ids_override.duplicate() if not ids_override.is_empty() else selection_ids(primary_id)
 	if conn.has_method("copy_blocks_params"):
 		conn.copy_blocks_params(ids)
 
-func cut_selection(primary_id: String) -> void:
+func cut_selection(primary_id: String, ids_override: Array = []) -> void:
 	var conn = _connector()
 	if conn == null:
 		return
-	var ids := selection_ids(primary_id)
+	var ids: Array = ids_override.duplicate() if not ids_override.is_empty() else selection_ids(primary_id)
 	if conn.has_method("cut_blocks"):
 		conn.cut_blocks(ids)
 	_refresh()
 
-func duplicate_selection(primary_id: String) -> void:
+func duplicate_selection(primary_id: String, ids_override: Array = []) -> void:
 	var conn = _connector()
 	if conn == null:
 		return
-	var ids := selection_ids(primary_id)
-	# Копия появляется НА ТОМ ЖЕ МЕСТЕ (at_original = true), без смещения:
-	# дубликат ставится ровно поверх оригинала и сразу выделяется, после
-	# чего его можно сдвинуть инструментом Move.
+	var ids: Array = ids_override.duplicate() if not ids_override.is_empty() else selection_ids(primary_id)
+	var gm = conn.get("game_main")
+	if gm != null and gm.has_method("begin_bulk_sync"):
+		gm.begin_bulk_sync()
 	var new_ids: Array = []
 	for bid in ids:
 		if not conn.has_method("duplicate_block"):
 			continue
-		var nb = conn.duplicate_block(str(bid), true)
+		var nb = conn.duplicate_block(str(bid), true, Vector3(1, 0, 1), false, false)
 		if nb != null and nb.has_meta("id"):
 			new_ids.append(str(nb.get_meta("id")))
+	if gm != null and gm.has_method("end_bulk_sync"):
+		gm.end_bulk_sync()
 	if new_ids.is_empty():
 		_refresh()
 		return
+	_refresh()
 	if conn.has_method("set_multi_selection"):
 		conn.set_multi_selection(new_ids)
-	# Ручки инструментов — на новых блоках, а не на старом месте
 	if conn.has_method("refresh_tool_handles"):
 		conn.refresh_tool_handles()
 	var panel = _properties()
 	if panel and panel.has_method("_set_multi_mode"):
-		panel._set_multi_mode(new_ids.size())
-	_refresh()
+		panel._set_multi_mode(new_ids)
 
 func remove_selection(primary_id: String) -> void:
 	var conn = _connector()

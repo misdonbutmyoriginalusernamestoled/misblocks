@@ -44,6 +44,17 @@ var head_local_y := 0.0    # смещение шарнира головы от �
 var torso_local_y := 0.0
 var arm_span := 0.0        # половина расстояния между плечами
 
+# Accessory projects live next to the site's mbproj folder.
+const ACCESSORY_DIR := "res://mbproj/"
+const ACCESSORY_FILES := {
+	"hat": {"cap": "hat-cap", "tophat": "hat-tophat", "crown": "hat-crown"},
+	"glasses": {"shades": "glasses-shades", "specs": "glasses-specs"},
+	"mask": {"bandana": "mask-bandana", "visor": "mask-visor"},
+	"back": {"backpack": "back-backpack", "wings": "back-wings"},
+}
+var accessory_nodes: Array = []
+static var _accessory_cache: Dictionary = {}
+
 # Центр торса в координатах .mbproj. Корень сдвигается на -ref_pos, поэтому
 # в системе аватара центр торса оказывается в нуле.
 var ref_pos := Vector3.ZERO
@@ -76,7 +87,7 @@ func build_from_blocks(blocks: Array) -> bool:
 		if _is_body_part(key) and not found.has(key):
 			found[key] = bd
 	if found.is_empty():
-		push_warning("AvatarRig: не найдено ни одной части тела по именам")
+		push_warning("AvatarRig: no body parts matched the expected names")
 		return false
 
 	# 2) Меряем модель: низ ступней и верх головы (в координатах .mbproj)
@@ -293,6 +304,122 @@ func _attach_face(head_mesh: MeshInstance3D, size: Vector3) -> void:
 	set_face(FACE_DEFAULT)
 
 
+# Облик персонажа из аккаунта: кожа на голову/руки/ноги, рубашка на торс,
+# лицо — на голову. Пустые поля оставляют значения из Player.mbproj.
+func apply_appearance(skin_color: String, shirt_color: String, face: String = "", accessories: Dictionary = {}) -> void:
+	var skin := skin_color.strip_edges()
+	var shirt := shirt_color.strip_edges()
+	var wanted_face := face.strip_edges()
+	print("🧍 Appearance: skin=", skin, " shirt=", shirt, " face=", wanted_face)
+	if not skin.is_empty():
+		for key in [PART_HEAD, PART_LEFT_ARM, PART_RIGHT_ARM, PART_LEFT_LEG, PART_RIGHT_LEG]:
+			set_part_color(key, skin)
+	if not shirt.is_empty():
+		set_part_color(PART_TORSO, shirt)
+	if not wanted_face.is_empty():
+		set_face(wanted_face)
+	apply_accessories(accessories)
+
+
+# Adds the equipped hat/glasses/mask/back projects to the head/torso. The
+# accessory .mbproj files use coordinates relative to the part centre, exactly
+# like the website customizer, so the meshes can be parented to the part mesh.
+func apply_accessories(accessories: Dictionary) -> void:
+	for node in accessory_nodes:
+		if node != null and is_instance_valid(node):
+			node.queue_free()
+	accessory_nodes.clear()
+	if root == null:
+		return
+	var acc := accessories if typeof(accessories) == TYPE_DICTIONARY else {}
+	for category in ["hat", "glasses", "mask", "back"]:
+		var value := str(acc.get(category, "none"))
+		if value.is_empty() or value == "none":
+			continue
+		var files: Dictionary = ACCESSORY_FILES.get(category, {})
+		var file_name := str(files.get(value, ""))
+		if file_name.is_empty():
+			continue
+		var blocks := _load_accessory_blocks(file_name)
+		if blocks.is_empty():
+			continue
+		var anchor: MeshInstance3D = parts.get(PART_HEAD if category != "back" else PART_TORSO)
+		if anchor == null or not is_instance_valid(anchor):
+			continue
+		var holder := Node3D.new()
+		holder.name = "Accessory_" + category
+		anchor.add_child(holder)
+		for b in blocks:
+			if typeof(b) != TYPE_DICTIONARY:
+				continue
+			var bd := b as Dictionary
+			var mesh := MeshInstance3D.new()
+			var box := BoxMesh.new()
+			box.size = Vector3(
+				maxf(float(bd.get("SizeX", 0.1)), 0.001),
+				maxf(float(bd.get("SizeY", 0.1)), 0.001),
+				maxf(float(bd.get("SizeZ", 0.1)), 0.001))
+			mesh.mesh = box
+			mesh.position = Vector3(float(bd.get("X", 0.0)), float(bd.get("Y", 0.0)), float(bd.get("Z", 0.0)))
+			mesh.rotation = Vector3(float(bd.get("RotX", 0.0)), float(bd.get("RotY", 0.0)), float(bd.get("RotZ", 0.0)))
+			var mat := StandardMaterial3D.new()
+			var color := _parse_color(str(bd.get("Color", "#FFFFFF")))
+			var transparency := clampf(float(bd.get("Transparency", 0.0)), 0.0, 1.0)
+			color.a = 1.0 - transparency
+			mat.albedo_color = color
+			if transparency > 0.001:
+				mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			mesh.material_override = mat
+			# Small cosmetic parts disappear earlier than the body.
+			mesh.visibility_range_end = 55.0
+			holder.add_child(mesh)
+		accessory_nodes.append(holder)
+
+
+func _load_accessory_blocks(file_name: String) -> Array:
+	if _accessory_cache.has(file_name):
+		return _accessory_cache[file_name]
+	var path := ACCESSORY_DIR + file_name + ".mbproj"
+	if not FileAccess.file_exists(path):
+		_accessory_cache[file_name] = []
+		return []
+	var text := FileAccess.get_file_as_string(path)
+	var parsed = JSON.parse_string(text)
+	if typeof(parsed) != TYPE_DICTIONARY or not parsed.has("blocks"):
+		_accessory_cache[file_name] = []
+		return []
+	var blocks = parsed["blocks"]
+	if typeof(blocks) != TYPE_ARRAY:
+		_accessory_cache[file_name] = []
+		return []
+	var visible: Array = []
+	for block in blocks:
+		if typeof(block) == TYPE_DICTIONARY and _is_reference_block(block):
+			continue
+		visible.append(block)
+	_accessory_cache[file_name] = visible
+	return visible
+
+# Guide blocks (the player model embedded in an accessory project so it can be
+# fitted in the editor) are marked in the file and must never render at runtime.
+func _is_reference_block(block: Dictionary) -> bool:
+	if bool(block.get("Reference", block.get("reference", false))):
+		return true
+	var meta = block.get("_meta", null)
+	return typeof(meta) == TYPE_DICTIONARY and bool((meta as Dictionary).get("reference", false))
+
+# Перекрасить одну часть тела. Цвет — "#d0b76b" или "d0b76b", как на сайте.
+# Материал собирается тем же plain-путём, что и при сборке из .mbproj:
+# у мелких частей тела не должно быть тайла текстуры.
+func set_part_color(key: String, color_text: String) -> bool:
+	var mesh = parts.get(key)
+	if mesh == null or not is_instance_valid(mesh):
+		return false
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = _parse_color(color_text)
+	mesh.set_surface_override_material(0, Materials.apply(mat, "Plastic", Vector3.ONE, true))
+	return true
+
 # Сменить лицо: rig.set_face("happy_smiley")
 func set_face(name_no_ext: String) -> bool:
 	face_name = name_no_ext
@@ -300,7 +427,7 @@ func set_face(name_no_ext: String) -> bool:
 		return false
 	var tex := _load_face_texture(name_no_ext)
 	if tex == null:
-		push_warning("AvatarRig: лицо не найдено: " + name_no_ext)
+		push_warning("AvatarRig: face not found: " + name_no_ext)
 		face_node.visible = false
 		return false
 	var mat := StandardMaterial3D.new()
@@ -364,14 +491,27 @@ func _load_face_texture(name_no_ext: String) -> Texture2D:
 		for x in range(w):
 			var c := img.get_pixel(x, y)
 			var lum := (c.r + c.g + c.b) / 3.0
+			# НАСЫЩЕННОСТЬ отличает цветной рисунок (cheburek) от чёрных
+			# линий. Раньше КАЖДЫЙ пиксель красился в чёрный, а альфа
+			# считалась по яркости: светлый чебурек получал альфу 0.1 и
+			# сквозь него просвечивала кожа головы — «лицо цвета кожи».
+			var mx := maxf(c.r, maxf(c.g, c.b))
+			var mn := minf(c.r, minf(c.g, c.b))
+			var sat := mx - mn
 			# Насколько пиксель НЕ белый (0 — чистый белый, 1 — чёрный)
 			var ink := clampf((FACE_WHITE_CUTOFF - lum) / FACE_WHITE_CUTOFF, 0.0, 1.0)
-			# Итоговая непрозрачность: исходная альфа × количество «чернил»
-			var out_a := c.a * ink
+			var out_a: float
+			if sat > 0.06:
+				# Цветной рисунок: сохраняем и цвет, и исходную альфу.
+				out_a = c.a
+			else:
+				# Чёрные линии: альфа по «чернилам», цвет чёрный.
+				out_a = c.a * ink
 			if out_a <= 0.004:
 				img.set_pixel(x, y, Color(0, 0, 0, 0))
+			elif sat > 0.06:
+				img.set_pixel(x, y, Color(c.r, c.g, c.b, out_a))
 			else:
-				# Цвет линий оставляем чёрным: сглаживание делает альфа
 				img.set_pixel(x, y, Color(0, 0, 0, out_a))
 	# create_from_image НЕ сжимает — альфа сохраняется
 	var tex := ImageTexture.create_from_image(img)
@@ -452,6 +592,7 @@ func _clear() -> void:
 		c.queue_free()
 	parts.clear()
 	joints.clear()
+	accessory_nodes.clear()
 	root = null
 
 
@@ -470,11 +611,15 @@ var _head_pitch := 0.0       # наклон головы (по взгляду в
 # Подбирается замером (см. _air_sign), потому что ориентация модели из
 # .mbproj заранее неизвестна.
 var _forward_sign := 0.0
+# Текущий замах рук в позе полёта. Сглаживается, чтобы даже шумный вход
+# (например, вертикальная скорость от сети) не дёргал руки покадрово.
+var _air_reach := 1.75
 
 const WALK_FREQ := 9.0       # частота шага (рад/с при полной скорости)
 const ARM_AMPLITUDE := 0.75  # размах рук (рад)
 const LEG_AMPLITUDE := 0.85  # размах ног (рад)
 const SWING_SMOOTH := 8.0    # скорость выхода на полную амплитуду
+const AIR_REACH_SMOOTH := 10.0  # скорость изменения замаха в полёте
 
 # Обновление анимации. Вызывается каждый кадр из Player.
 #   speed01     — доля от максимальной скорости (0..1)
@@ -506,7 +651,7 @@ func animate(delta: float, speed01: float, on_floor: bool,
 	elif on_floor:
 		_apply_walk(s)
 	else:
-		_apply_air(vertical)
+		_apply_air(vertical, delta)
 	_apply_head()
 
 
@@ -591,18 +736,21 @@ func _air_sign() -> float:
 	return _forward_sign
 
 
-func _apply_air(vertical: float) -> void:
+func _apply_air(vertical: float, delta: float) -> void:
 	# up: +1 при быстром подъёме, -1 при быстром падении
 	var up := clampf(vertical / 6.0, -1.0, 1.0)
 	# Вперёд: при падении вытягиваем сильнее, при подъёме чуть меньше.
-	var reach := 1.75
+	var target_reach := 1.75
 	if up < 0.0:
-		reach = 1.75 + 0.35 * (-up)      # падение: руки максимально вперёд
+		target_reach = 1.75 + 0.35 * (-up)   # падение: руки максимально вперёд
 	else:
-		reach = 1.75 - 0.45 * up         # подъём: ближе к телу
+		target_reach = 1.75 - 0.45 * up      # подъём: ближе к телу
+	# Сглаживаем сам замах: вход может быть шумным (сеть, край кадра), но
+	# поза не должна дёргаться. Это страховка поверх сглаженной скорости.
+	_air_reach = move_toward(_air_reach, target_reach, delta * AIR_REACH_SMOOTH)
 	var s := _air_sign()
-	_rotate_joint(PART_LEFT_ARM, Vector3(s * reach, 0, 0))
-	_rotate_joint(PART_RIGHT_ARM, Vector3(s * reach, 0, 0))
+	_rotate_joint(PART_LEFT_ARM, Vector3(s * _air_reach, 0, 0))
+	_rotate_joint(PART_RIGHT_ARM, Vector3(s * _air_reach, 0, 0))
 	# Ноги: та же плоскость, что и руки (вбок не уводим)
 	_rotate_joint(PART_LEFT_LEG, Vector3(-s * 0.35, 0, 0))
 	_rotate_joint(PART_RIGHT_LEG, Vector3(s * 0.2, 0, 0))
@@ -628,6 +776,7 @@ func reset_pose() -> void:
 	_arm_swing = 0.0
 	_leg_swing = 0.0
 	_head_pitch = 0.0
+	_air_reach = 1.75
 	for key in joints:
 		(joints[key] as Node3D).rotation = Vector3.ZERO
 
