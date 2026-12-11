@@ -148,11 +148,22 @@ static func build_world_from_data(parent: Node3D, blocks_data: Array) -> Array:
 		var block = build_block(parent, item)
 		if block != null:
 			created.append(block)
+	var sculpture_blocks: Array = []
 	for b in created:
 		if b != null and is_instance_valid(b) and str(b.get_meta("type", "")) == "Sculpture":
-			_rebuild_sculpture_runtime(b)
+			sculpture_blocks.append(b)
+	_rebuild_sculptures_serial(sculpture_blocks)
 	print("[PERF] WorldBuilder.build_world_from_data: blocks=", created.size(), " ms=", Time.get_ticks_msec() - _perf_t0)
 	return created
+
+# One sculpture per frame. Baking all of them in the same frame produced a
+# noticeable freeze at the start of a world with many CSG sculptures.
+static func _rebuild_sculptures_serial(blocks: Array) -> void:
+	for b in blocks:
+		if b == null or not is_instance_valid(b):
+			continue
+		await b.get_tree().process_frame
+		await _rebuild_sculpture_runtime(b)
 
 # Создаёт ОДИН блок из словаря данных.
 static func build_block(parent: Node3D, data: Dictionary) -> MeshInstance3D:
@@ -189,13 +200,13 @@ static func build_block(parent: Node3D, data: Dictionary) -> MeshInstance3D:
 	# This keeps phones from drawing thousands of tiny cubes in the distance.
 	var span := maxf(size.x, maxf(size.y, size.z))
 	if span <= 0.4:
-		block.visibility_range_end = 26.0
+		block.visibility_range_end = 45.0
 	elif span <= 1.0:
-		block.visibility_range_end = 48.0
+		block.visibility_range_end = 75.0
 	elif span <= 2.5:
-		block.visibility_range_end = 80.0
+		block.visibility_range_end = 120.0
 	elif span <= 6.0:
-		block.visibility_range_end = 140.0
+		block.visibility_range_end = 200.0
 
 	# МИГРАЦИЯ СТАРЫХ ПРОЕКТОВ.
 	#

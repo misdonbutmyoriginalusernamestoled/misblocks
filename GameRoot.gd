@@ -92,6 +92,7 @@ var net_states := {}       # peer_id -> {"x","y","z","rot_y"} (хосту от �
 var net_bcast_timer := 0.0
 var net_bcast_interval := 0.05    # 20 Гц - рассылка позиций хоста
 var net_send_timer := 0.0
+var _touch_timer := 0.0
 var net_send_interval := 0.04     # 25 Гц - отправка позиции клиента
 var _net_welcomed := false
 # Ожидание подключения при Join. ENet на недоступный адрес может «молчать»
@@ -242,8 +243,12 @@ func _process(delta):
 	# Тик рантайма скриптов MisLua (каждый кадр, не только в сети)
 	if lua_rt and lua_rt.active_count() > 0:
 		lua_rt.process_frame(delta)
-	# КАСАНИЯ (OnTouch / PlayerTouch): все игроки — локальный + удалённые
-	_update_touches()
+	# КАСАНИЯ (OnTouch / PlayerTouch): все игроки — локальный + удалённые.
+	# 30 Гц достаточно для датчиков поездов и не грузит кадр лишними запросами.
+	_touch_timer += delta
+	if _touch_timer >= 0.033:
+		_touch_timer = 0.0
+		_update_touches()
 	# Курсор «рука» над объектами с детектором кликов
 	if _click_dispatcher != null and is_instance_valid(_click_dispatcher):
 		_click_dispatcher.update_hover()

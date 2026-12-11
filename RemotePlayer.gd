@@ -320,11 +320,11 @@ func _physics_process(delta):
 
 	# look_pitch — наклон головы. Передаём взгляд, иначе голова чужого
 	# игрока всегда смотрит прямо, хотя владелец повернул её вверх/вниз.
-	# LOD: remote players farther than 110 m skip the animation and body draw.
+	# LOD: remote players farther than 150 m skip the animation and body draw.
 	# Position still interpolates every frame, so they pop back in correctly.
 	var cam := get_viewport().get_camera_3d()
 	if cam != null:
-		var far := cam.global_position.distance_squared_to(global_position) > 110.0 * 110.0
+		var far := cam.global_position.distance_squared_to(global_position) > 150.0 * 150.0
 		rig.visible = not far
 		if nick_label != null:
 			nick_label.visible = not far

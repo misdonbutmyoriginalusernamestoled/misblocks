@@ -387,7 +387,7 @@ func apply_accessories(accessories: Dictionary) -> void:
 				mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 			mesh.material_override = mat
 			# Small cosmetic parts disappear earlier than the body.
-			mesh.visibility_range_end = 55.0
+			mesh.visibility_range_end = 90.0
 			holder.add_child(mesh)
 		accessory_nodes.append(holder)
 	if equipped.is_empty():

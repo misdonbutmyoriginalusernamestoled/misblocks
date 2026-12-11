@@ -126,17 +126,33 @@ func _detector_at(screen_pos: Vector2):
 # Курсор-индикатор: «рука» над объектами с активным детектором. Вызывается
 # из GameRoot каждый кадр; в редакторе диспетчер не создаётся. Установка
 # каждый кадр недорога, а готового getter'а у Input нет.
+# Кэш последнего hover-запроса: при неподвижной мыши и камере луч не нужен.
+var _last_mouse := Vector2(-99999, -99999)
+var _last_hover_xf := Transform3D()
+var _hover_valid := false
+var _last_hover_hand := false
+
 func update_hover() -> void:
-	var det = null
-	if camera != null and not _detectors.is_empty():
-		var vp: Viewport = camera.get_viewport()
-		if vp != null:
-			det = _detector_at(vp.get_mouse_position())
+	if camera == null or _detectors.is_empty():
+		return
+	var vp: Viewport = camera.get_viewport()
+	if vp == null:
+		return
+	var mouse := vp.get_mouse_position()
+	var xf := camera.global_transform
+	if _hover_valid and mouse.is_equal_approx(_last_mouse) and xf.is_equal_approx(_last_hover_xf):
+		return
+	_last_mouse = mouse
+	_last_hover_xf = xf
+	_hover_valid = true
+	var det = _detector_at(mouse)
 	var show_hand := false
 	if det != null and (det.left_enabled or det.right_enabled or det.wheel_enabled):
 		show_hand = true
-	Input.set_default_cursor_shape(
-			Input.CURSOR_POINTING_HAND if show_hand else Input.CURSOR_ARROW)
+	if show_hand != _last_hover_hand:
+		_last_hover_hand = show_hand
+		Input.set_default_cursor_shape(
+				Input.CURSOR_POINTING_HAND if show_hand else Input.CURSOR_ARROW)
 
 
 func _dispatch_click(screen_pos: Vector2, kind: String) -> void:
