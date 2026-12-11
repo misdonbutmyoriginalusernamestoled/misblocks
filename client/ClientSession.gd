@@ -40,7 +40,7 @@ const DEFAULT_PORT := 4242
 
 # Метка сборки клиента. Печатается в консоль и видна в меню: по ней сразу
 # понятно, свежая ли версия запущена, — иначе легко тестировать старый exe.
-const CLIENT_BUILD := "0.7 client-b163"
+const CLIENT_BUILD := "0.7 client-b164"
 const LOG_MAX_BYTES := 262144
 
 # Режим приложения: true — запущен игровой клиент, false — редактор.
@@ -1050,6 +1050,20 @@ func _on_session_response(result: int, response_code: int,
 		return
 
 	match kind:
+		"heartbeat":
+			# Сайт мог пересоздать relay (например, после рестарта сервиса).
+			# Без перезапуска локального прокси хост остаётся на старом порту,
+			# а гостям уже выдают новый — они стучатся в пустоту.
+			var beat_host := str(data.get("relayHost", "")).strip_edges()
+			var beat_port := int(data.get("relayPort", 0))
+			var beat_token := str(data.get("relayToken", ""))
+			if beat_port > 0 and not beat_host.is_empty() and not beat_token.is_empty() \
+					and (beat_host != relay_host or beat_port != relay_port \
+					or beat_token != relay_token or not relay_active):
+				relay_host = beat_host
+				relay_port = beat_port
+				relay_token = beat_token
+				_start_relay_proxy()
 		"create":
 			var new_code := str(data.get("code", ""))
 			if new_code.is_empty():
