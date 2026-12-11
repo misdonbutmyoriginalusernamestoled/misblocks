@@ -649,24 +649,21 @@ func _load_custom_accessory_blocks(id: String) -> Array:
 		return _accessory_cache[id]
 	var session = _session_node()
 	if session == null or not session.has_method("ensure_custom_asset"):
-		_accessory_cache[id] = []
 		return []
 	var path := str(session.ensure_custom_asset(id))
 	if path.is_empty() or not FileAccess.file_exists(path):
-		_accessory_cache[id] = []
 		return []
 	var text := FileAccess.get_file_as_string(path)
 	var parsed = JSON.parse_string(text)
 	if typeof(parsed) != TYPE_DICTIONARY:
-		_accessory_cache[id] = []
 		return []
 	var entity = parsed.get("entity", parsed)
 	if typeof(entity) != TYPE_DICTIONARY:
-		_accessory_cache[id] = []
 		return []
 	var out: Array = []
 	_collect_custom_accessory_blocks(entity, out)
-	_accessory_cache[id] = out
+	if not out.is_empty():
+		_accessory_cache[id] = out
 	return out
 
 func _collect_custom_accessory_blocks(entity: Dictionary, out: Array) -> void:
