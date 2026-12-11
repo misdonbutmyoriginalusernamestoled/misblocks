@@ -181,9 +181,18 @@ func _target_scene(client: bool) -> String:
 		# хоста — это умеет только загрузочный экран client/Client.tscn.
 		if not str(session.pending_join_code).is_empty():
 			return "res://client/Client.tscn"
-		# Плейтест из редактора: клиент запущен с --world=<файл>. Мир
-		# грузит сам Game.tscn, меню клиента в этом случае не нужно.
-		if not str(session.world_path).is_empty():
+		# Явный --world= — плейтест конкретного мира из редактора. Просто
+		# сохранённый world_path больше не уводит с домашнего экрана: иначе
+		# после первого Play! клиент при каждом запуске (особенно на телефоне)
+		# открывал старый мир и новый поиск игр был недоступен.
+		var explicit_world := false
+		for arg in OS.get_cmdline_args():
+			if arg.begins_with("--world="):
+				explicit_world = true
+		for arg in OS.get_cmdline_user_args():
+			if arg.begins_with("--world="):
+				explicit_world = true
+		if explicit_world and not str(session.world_path).is_empty():
 			return "res://Game.tscn"
 		if mode == "host" or mode == "join":
 			return "res://Game.tscn"

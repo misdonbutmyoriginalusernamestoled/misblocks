@@ -95,12 +95,24 @@ func _build_ui() -> void:
 	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(bg)
 
+	# Экран должен прокручиваться: на телефоне в альбомной ориентации
+	# домашний блок с поиском выше видимой области, и без скролла часть
+	# кнопок просто обрезалась.
+	var scroll := ScrollContainer.new()
+	scroll.set_anchors_preset(Control.PRESET_FULL_RECT)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	add_child(scroll)
+
 	var center := CenterContainer.new()
-	center.set_anchors_preset(Control.PRESET_FULL_RECT)
-	add_child(center)
+	center.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	center.custom_minimum_size = Vector2(0, maxf(0.0, get_viewport_rect().size.y - 24.0))
+	scroll.add_child(center)
 
 	var column := UiKit.make_box(14)
 	column.alignment = BoxContainer.ALIGNMENT_CENTER
+	column.custom_minimum_size = Vector2(
+			minf(440.0, maxf(280.0, get_viewport_rect().size.x - 36.0)), 0)
 	center.add_child(column)
 
 	var row := HBoxContainer.new()
@@ -146,7 +158,7 @@ func _build_ui() -> void:
 	_detail = UiKit.make_label("", 11, Color(0.9, 0.6, 0.5))
 	_detail.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_detail.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_detail.custom_minimum_size = Vector2(420, 0)
+	_detail.custom_minimum_size = Vector2(0, 0)
 	column.add_child(_detail)
 
 	_home_panel = _make_home_panel()
@@ -199,7 +211,7 @@ func _finish_bar() -> void:
 # полноценное меню — только то, что нужно, чтобы запустить игру без сайта.
 func _make_home_panel() -> VBoxContainer:
 	var box := UiKit.make_box(8)
-	box.custom_minimum_size = Vector2(440, 0)
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 
 	var caption := UiKit.make_label("Play a place", 14, Color(0.85, 0.92, 0.85))
 	caption.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -254,6 +266,8 @@ func _on_games_found(games: Array) -> void:
 		var author := str(item.get("author", "unknown"))
 		var button := UiKit.make_button(title + " — by " + author, 30)
 		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		button.clip_text = true
+		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		button.pressed.connect(_launch_game.bind(id, title))
 		_search_results.add_child(button)
 		shown += 1
@@ -297,11 +311,18 @@ func _open_settings() -> void:
 	_settings_layer.mouse_filter = Control.MOUSE_FILTER_STOP
 	add_child(_settings_layer)
 
-	var center := CenterContainer.new()
-	center.set_anchors_preset(Control.PRESET_FULL_RECT)
-	_settings_layer.add_child(center)
+	var scroll := ScrollContainer.new()
+	scroll.set_anchors_preset(Control.PRESET_FULL_RECT)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	_settings_layer.add_child(scroll)
 
-	_settings_panel = UiKit.make_panel(430)
+	var center := CenterContainer.new()
+	center.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	center.custom_minimum_size = Vector2(0, maxf(0.0, get_viewport_rect().size.y - 24.0))
+	scroll.add_child(center)
+
+	_settings_panel = UiKit.make_panel(int(minf(430.0, maxf(280.0, get_viewport_rect().size.x - 32.0))))
 	center.add_child(_settings_panel)
 
 	var box := UiKit.make_box(10)
