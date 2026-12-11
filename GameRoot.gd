@@ -1174,6 +1174,12 @@ func _on_net_message(sender: int, msg: String, data: Dictionary):
 		NetProtocol.MSG_BLOCK_STATE:
 			if not NetworkManager.is_host:
 				_on_block_state(data)
+		NetProtocol.MSG_SCRIPT_EVENT:
+			if NetworkManager.is_host:
+				var parent_id := str(data.get("parentId", ""))
+				var script_event := str(data.get("event", ""))
+				if not parent_id.is_empty() and script_event in ["OnClick", "OnRightClick", "OnWheelClick"]:
+					_emit_component_event(parent_id, script_event)
 
 func _on_hello(sender: int, data: Dictionary):
 	if not NetworkManager.is_host:
@@ -1587,7 +1593,14 @@ func _apply_block_state(delta: float) -> void:
 			if current.origin.distance_squared_to(target.origin) < 0.0004:
 				(body as Node3D).global_transform = target
 			else:
-				(body as Node3D).global_transform = current.interpolate_with(target, weight)
+				# Slerp только по повороту: Transform3D.interpolate_with на
+				# масштабированных телах иногда даёт зеркальную основу.
+				var cur_basis := current.basis.orthonormalized()
+				var target_basis := target.basis.orthonormalized()
+				var new_basis := cur_basis.slerp(target_basis, weight)
+				(body as Node3D).global_transform = Transform3D(
+						new_basis.scaled(current.basis.get_scale()),
+						current.origin.lerp(target.origin, weight))
 			(body as RigidBody3D).linear_velocity = info.get("v", Vector3.ZERO)
 			(body as RigidBody3D).sleeping = false
 			continue
@@ -2211,9 +2224,9 @@ func _sync_click_node(entity: Dictionary) -> void:
 	existing.parent_block_id = ppid
 	existing.apply(entity)
 	# События кликов -> функции скрипта (OnClick / OnRightClick / OnWheelClick)
-	existing.clicked.connect(func(): _emit_component_event(ppid, "OnClick"))
-	existing.right_clicked.connect(func(): _emit_component_event(ppid, "OnRightClick"))
-	existing.wheel_clicked.connect(func(): _emit_component_event(ppid, "OnWheelClick"))
+	existing.clicked.connect(func(): _on_world_click(ppid, "OnClick"))
+	existing.right_clicked.connect(func(): _on_world_click(ppid, "OnRightClick"))
+	existing.wheel_clicked.connect(func(): _on_world_click(ppid, "OnWheelClick"))
 	# Регистрация: блок родителя (или все блоки модели)
 	var registered := 0
 	var reg_ids: Array = []
@@ -2333,6 +2346,20 @@ func _emit_component_event(parent_id: String, handler: String, args: Array = [])
 	if lua_rt == null:
 		return
 	lua_rt.emit_event(parent_id, handler, args)
+
+# Клики по объектам — через хоста. Иначе локальный скрипт двери срабатывал
+# только у нажавшего, а остальные видели закрытую дверь. Хост выполняет
+# OnClick, после чего block_state рассылает движение двери всем.
+func _on_world_click(parent_id: String, handler: String) -> void:
+	if parent_id.is_empty():
+		return
+	if is_online and NetworkManager.is_networked() and not NetworkManager.is_host:
+		NetworkManager.send_to(1, NetProtocol.MSG_SCRIPT_EVENT, {
+			"parentId": parent_id,
+			"event": handler,
+		})
+		return
+	_emit_component_event(parent_id, handler)
 
 # КАСАНИЯ (OnTouch / PlayerTouch): локальный игрок + удалённые (сеть).
 # Отсутствие игрока не отключает касания телами (Touched): поезд должен
