@@ -18,6 +18,10 @@ const UiKit = preload("res://client/ClientUiKit.gd")
 const ClientApiScript = preload("res://client/ClientApi.gd")
 const SettingsScript = preload("res://Settings.gd")
 const UIScaleUtil = preload("res://UIScale.gd")
+const StylesheetScript = preload("res://Stylesheet.gd")
+
+const UI_SCALE_VALUES := [-1.0, 1.0, 1.25, 1.5, 1.75, 2.0]
+const UI_SCALE_NAMES := ["Auto (system)", "100%", "125%", "150%", "175%", "200%"]
 
 var api = null
 var session = null
@@ -32,6 +36,16 @@ var _bar_track: Control
 var _bar_tween: Tween
 var _game_title := ""
 var _busy := false
+
+# Домашний экран: поиск мест и настройки. Поиск требует входа — без аккаунта
+# клиент не играет и не показывает список.
+var _home_panel: VBoxContainer
+var _search_edit: LineEdit
+var _search_button: Button
+var _search_results: VBoxContainer
+var _search_status: Label
+var _settings_layer: Control
+var _settings_panel: PanelContainer
 
 func _ready() -> void:
 	session = get_node_or_null("/root/ClientSession")
@@ -51,6 +65,8 @@ func _ready() -> void:
 	api.profile_failed.connect(_on_profile_fail)
 	api.game_loaded.connect(_on_game_loaded)
 	api.game_failed.connect(_on_game_failed)
+	api.games_found.connect(_on_games_found)
+	api.games_failed.connect(_on_games_failed)
 	api.world_downloaded.connect(_on_world_ready)
 	api.world_failed.connect(_on_world_failed)
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
@@ -133,6 +149,10 @@ func _build_ui() -> void:
 	_detail.custom_minimum_size = Vector2(420, 0)
 	column.add_child(_detail)
 
+	_home_panel = _make_home_panel()
+	_home_panel.visible = false
+	column.add_child(_home_panel)
+
 	_buttons = HBoxContainer.new()
 	_buttons.alignment = BoxContainer.ALIGNMENT_CENTER
 	_buttons.add_theme_constant_override("separation", 10)
@@ -143,6 +163,9 @@ func _build_ui() -> void:
 	_site_button = UiKit.make_button("Open misblocks.ru", 30)
 	_site_button.pressed.connect(_open_site)
 	_buttons.add_child(_site_button)
+	var settings_button := UiKit.make_button("Settings", 30)
+	settings_button.pressed.connect(_open_settings)
+	_buttons.add_child(settings_button)
 	column.add_child(_buttons)
 
 	_start_bar_animation()
@@ -170,6 +193,236 @@ func _finish_bar() -> void:
 	await tween.finished
 	await get_tree().create_timer(0.25).timeout
 
+# ---------------------------------------------------------------- дом
+
+# Домашний экран после входа: небольшой поиск мест и настройки. Это не
+# полноценное меню — только то, что нужно, чтобы запустить игру без сайта.
+func _make_home_panel() -> VBoxContainer:
+	var box := UiKit.make_box(8)
+	box.custom_minimum_size = Vector2(440, 0)
+
+	var caption := UiKit.make_label("Play a place", 14, Color(0.85, 0.92, 0.85))
+	caption.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	box.add_child(caption)
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	_search_edit = UiKit.make_edit("Search places...")
+	_search_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_search_edit.text_submitted.connect(func(_text: String) -> void: _run_search())
+	row.add_child(_search_edit)
+	_search_button = UiKit.make_button("Search", 30)
+	_search_button.pressed.connect(_run_search)
+	row.add_child(_search_button)
+	box.add_child(row)
+
+	_search_status = UiKit.make_label("", 11)
+	_search_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	box.add_child(_search_status)
+
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.custom_minimum_size = Vector2(0, 128)
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_search_results = UiKit.make_box(4)
+	_search_results.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(_search_results)
+	box.add_child(scroll)
+	return box
+
+func _run_search() -> void:
+	if session == null or not session.is_signed_in():
+		return
+	var query := _search_edit.text.strip_edges() if _search_edit != null else ""
+	_search_status.remove_theme_color_override("font_color")
+	_search_status.text = "Searching…"
+	_clear_search_results()
+	api.search_games(str(session.site_url), query, str(session.token))
+
+func _on_games_found(games: Array) -> void:
+	_clear_search_results()
+	var shown := 0
+	for item in games:
+		if shown >= 8:
+			break
+		if not (item is Dictionary):
+			continue
+		var id := str(item.get("_id", ""))
+		if id.is_empty():
+			continue
+		var title := str(item.get("name", "Untitled"))
+		var author := str(item.get("author", "unknown"))
+		var button := UiKit.make_button(title + " — by " + author, 30)
+		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		button.pressed.connect(_launch_game.bind(id, title))
+		_search_results.add_child(button)
+		shown += 1
+	if shown == 0:
+		_search_status.text = "No places found."
+	else:
+		_search_status.text = str(shown) + (" place" if shown == 1 else " places")
+
+func _on_games_failed(message: String) -> void:
+	_search_status.text = message
+	_search_status.add_theme_color_override("font_color", Color(0.9, 0.6, 0.5))
+
+func _clear_search_results() -> void:
+	if _search_results == null:
+		return
+	for child in _search_results.get_children():
+		_search_results.remove_child(child)
+		child.queue_free()
+
+# Запуск выбранного места: карточка игры, затем файл мира — так же, как
+# делает Play! с сайта. Без входа кнопки поиска не показываются.
+func _launch_game(game_id: String, title: String) -> void:
+	if session == null or not session.is_signed_in() or game_id.is_empty():
+		return
+	session.pending_game_id = game_id
+	session.pending_join_code = ""
+	_home_panel.visible = false
+	_buttons.visible = false
+	_busy = true
+	_set_status("Opening \"" + title + "\"…", "")
+	api.fetch_game(str(session.site_url), game_id, str(session.token))
+
+# ---------------------------------------------------------------- настройки
+
+func _open_settings() -> void:
+	if _settings_layer != null and is_instance_valid(_settings_layer):
+		return
+	_settings_layer = ColorRect.new()
+	_settings_layer.color = Color(0, 0, 0, 0.55)
+	_settings_layer.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_settings_layer.mouse_filter = Control.MOUSE_FILTER_STOP
+	add_child(_settings_layer)
+
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_settings_layer.add_child(center)
+
+	_settings_panel = UiKit.make_panel(430)
+	center.add_child(_settings_panel)
+
+	var box := UiKit.make_box(10)
+	_settings_panel.add_child(box)
+	box.add_child(UiKit.make_title("Settings", 18))
+
+	# --- звук ---
+	box.add_child(UiKit.make_label("Sound", 13, Color(0.8, 0.9, 0.8)))
+	var volume_value := UiKit.make_label("", 11)
+	var volume := HSlider.new()
+	volume.min_value = 0
+	volume.max_value = 100
+	volume.step = 1
+	volume.value = roundf(SettingsScript.get_master_volume() * 100.0)
+	volume.custom_minimum_size = Vector2(0, 24)
+	volume.add_theme_stylebox_override("slider", UiKit.slider_track())
+	volume.add_theme_stylebox_override("grabber_area", UiKit.slider_fill())
+	volume.add_theme_stylebox_override("grabber_area_highlight", UiKit.slider_fill())
+	volume_value.text = "Master volume: " + str(int(volume.value)) + "%"
+	volume.value_changed.connect(func(value: float) -> void:
+		SettingsScript.set_master_volume(value / 100.0)
+		volume_value.text = "Master volume: " + str(int(value)) + "%")
+	box.add_child(volume)
+	box.add_child(volume_value)
+
+	# --- масштаб интерфейса ---
+	box.add_child(UiKit.make_label("Display", 13, Color(0.8, 0.9, 0.8)))
+	var dropdown := OptionButton.new()
+	for name in UI_SCALE_NAMES:
+		dropdown.add_item(name)
+	_style_option(dropdown)
+	var chosen := 1
+	var saved := float(SettingsScript.ui_scale)
+	if saved < 0.0:
+		chosen = 0
+	else:
+		var best := 999.0
+		for i in range(1, UI_SCALE_VALUES.size()):
+			var distance := absf(float(UI_SCALE_VALUES[i]) - saved)
+			if distance < best:
+				best = distance
+				chosen = i
+	dropdown.select(chosen)
+	dropdown.item_selected.connect(func(index: int) -> void:
+		SettingsScript.set_ui_scale(float(UI_SCALE_VALUES[clampi(index, 0, UI_SCALE_VALUES.size() - 1)]))
+		SettingsScript.apply_window_scale(SettingsScript.get_ui_scale())
+		UIScaleUtil.apply_windows(get_tree().root, SettingsScript.get_ui_scale()))
+	box.add_child(dropdown)
+
+	# --- камера ---
+	box.add_child(UiKit.make_label("Camera", 13, Color(0.8, 0.9, 0.8)))
+	var sens_value := UiKit.make_label("", 11)
+	var sens := HSlider.new()
+	sens.min_value = 10
+	sens.max_value = 300
+	sens.step = 5
+	sens.value = roundf(SettingsScript.get_camera_sensitivity() * 100.0)
+	sens.custom_minimum_size = Vector2(0, 24)
+	sens.add_theme_stylebox_override("slider", UiKit.slider_track())
+	sens.add_theme_stylebox_override("grabber_area", UiKit.slider_fill())
+	sens.add_theme_stylebox_override("grabber_area_highlight", UiKit.slider_fill())
+	sens_value.text = "Sensitivity: " + str(int(sens.value)) + "%"
+	sens.value_changed.connect(func(value: float) -> void:
+		SettingsScript.set_camera_sensitivity(value / 100.0)
+		sens_value.text = "Sensitivity: " + str(int(value)) + "%")
+	box.add_child(sens)
+	box.add_child(sens_value)
+
+	var invert_x := _check("Invert horizontal axis", SettingsScript.get_camera_invert_x())
+	invert_x.toggled.connect(func(on: bool) -> void: SettingsScript.set_camera_invert_x(on))
+	box.add_child(invert_x)
+	var invert_y := _check("Invert vertical axis", SettingsScript.get_camera_invert_y())
+	invert_y.toggled.connect(func(on: bool) -> void: SettingsScript.set_camera_invert_y(on))
+	box.add_child(invert_y)
+
+	var discord := _check("Show activity in Discord", SettingsScript.get_discord_presence())
+	discord.toggled.connect(func(on: bool) -> void:
+		SettingsScript.set_discord_presence(on)
+		var presence = get_node_or_null("/root/DiscordPresence")
+		if presence != null and presence.has_method("apply_settings"):
+			presence.apply_settings())
+	box.add_child(discord)
+
+	var close := UiKit.make_button("Close", 32)
+	close.pressed.connect(_close_settings)
+	box.add_child(close)
+
+func _close_settings() -> void:
+	if _settings_layer != null and is_instance_valid(_settings_layer):
+		_settings_layer.queue_free()
+	_settings_layer = null
+	_settings_panel = null
+
+func _check(text: String, is_on: bool) -> CheckBox:
+	var box := CheckBox.new()
+	box.text = text
+	box.button_pressed = is_on
+	box.add_theme_color_override("font_color", StylesheetScript.BUTTON_TEXT)
+	box.add_theme_color_override("font_hover_color", StylesheetScript.BUTTON_TEXT_HOVER)
+	box.add_theme_font_size_override("font_size", 12)
+	return box
+
+func _style_option(opt: OptionButton) -> void:
+	opt.custom_minimum_size = Vector2(0, 28)
+	opt.add_theme_stylebox_override("normal", StylesheetScript.button_normal())
+	opt.add_theme_stylebox_override("hover", StylesheetScript.button_hover())
+	opt.add_theme_stylebox_override("pressed", StylesheetScript.button_pressed())
+	opt.add_theme_stylebox_override("focus", StylesheetScript.button_normal())
+	opt.add_theme_color_override("font_color", StylesheetScript.BUTTON_TEXT)
+	opt.add_theme_color_override("font_hover_color", StylesheetScript.BUTTON_TEXT_HOVER)
+	opt.add_theme_font_size_override("font_size", 12)
+	var popup := opt.get_popup()
+	if popup != null:
+		popup.add_theme_stylebox_override("panel", StylesheetScript.popup_menu_style())
+		popup.add_theme_stylebox_override("normal", StylesheetScript.popup_item_normal())
+		popup.add_theme_stylebox_override("hover", StylesheetScript.popup_item_hover())
+		popup.add_theme_stylebox_override("pressed", StylesheetScript.popup_item_pressed())
+		popup.add_theme_stylebox_override("separator", StylesheetScript.popup_separator())
+		popup.add_theme_color_override("font_color", StylesheetScript.POPUP_TEXT_COLOR)
+		popup.add_theme_color_override("font_hover_color", StylesheetScript.POPUP_TEXT_HOVER)
+
 # ---------------------------------------------------------------- старт
 
 func _boot() -> void:
@@ -178,6 +431,9 @@ func _boot() -> void:
 	_busy = true
 	_set_status("Starting…", "")
 	_buttons.visible = false
+	_close_settings()
+	if _home_panel != null:
+		_home_panel.visible = false
 	if _bar_track != null:
 		_bar_track.visible = true
 	_start_bar_animation()
@@ -202,6 +458,8 @@ func _boot() -> void:
 func _require_sign_in() -> void:
 	_busy = false
 	_close_bar()
+	if _home_panel != null:
+		_home_panel.visible = false
 	_set_status("Sign in to play", "Open misblocks.ru, sign in, then press Play! on a game.")
 	if _detail != null:
 		_detail.add_theme_color_override("font_color", Color(0.62, 0.72, 0.64))
@@ -223,6 +481,8 @@ func _set_status(text: String, detail: String) -> void:
 func _fail(text: String, detail: String = "") -> void:
 	_busy = false
 	_close_bar()
+	if _home_panel != null:
+		_home_panel.visible = false
 	if _detail != null:
 		_detail.add_theme_color_override("font_color", Color(0.9, 0.6, 0.5))
 	_set_status(text, detail)
@@ -381,9 +641,12 @@ func _show_home() -> void:
 	if presence != null and presence.has_method("set_menu"):
 		presence.set_menu()
 	var nick := str(session.username) if session != null else ""
-	_set_status("Ready to play", "Signed in as " + nick + ". Choose a game on misblocks.ru and press Play!.")
+	_set_status("Ready to play", "Signed in as " + nick + ". Search for a place below or press Play! on the site.")
 	if _detail != null:
 		_detail.add_theme_color_override("font_color", Color(0.62, 0.72, 0.64))
 	_retry_button.visible = false
 	_site_button.visible = true
 	_buttons.visible = true
+	if _home_panel != null:
+		_home_panel.visible = true
+		_run_search()

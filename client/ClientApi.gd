@@ -20,6 +20,8 @@ signal profile_loaded(data: Dictionary)
 signal profile_failed(message: String)
 signal game_loaded(game: Dictionary)
 signal game_failed(message: String)
+signal games_found(games: Array)
+signal games_failed(message: String)
 signal world_downloaded(path: String)
 signal world_failed(message: String)
 signal action_done(message: String)
@@ -63,6 +65,15 @@ func report_player(base_url: String, token: String, username: String, reason: St
 # передаём: модератор должен проверить игру из очереди до одобрения.
 func fetch_game(base_url: String, game_id: String, token: String = "") -> void:
 	_request_get(base_url, "/api/games/" + game_id.uri_encode(), token, "game")
+
+# Поиск мест из клиента. Пустой запрос возвращает недавние одобренные игры:
+# так домашний экран сразу показывает, что можно запустить.
+func search_games(base_url: String, query: String, token: String = "") -> void:
+	var q := query.strip_edges()
+	var path := "/api/search/places"
+	if not q.is_empty():
+		path += "?q=" + q.uri_encode()
+	_request_get(base_url, path, token, "search")
 
 # Скачать файл мира в dest_path (user://…). Принимается только свой
 # /uploads/… — чужой или внешний URL от сервера не выполняем.
@@ -170,6 +181,12 @@ func _on_request_completed(result: int, response_code: int,
 		_cleanup()
 		game_loaded.emit(data)
 		return
+	if kind == "search":
+		_kind = ""
+		_cleanup()
+		var games = data.get("games", [])
+		games_found.emit(games if games is Array else [])
+		return
 	if kind == "action":
 		_kind = ""
 		_cleanup()
@@ -190,6 +207,8 @@ func _fail_kind(kind: String, message: String) -> void:
 			profile_failed.emit(message)
 		"game":
 			game_failed.emit(message)
+		"search":
+			games_failed.emit(message)
 		"world":
 			world_failed.emit(message)
 		"action":
