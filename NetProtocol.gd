@@ -26,6 +26,7 @@ const MSG_PLAYER_JOIN := "player_join"            # хост -> все: {id, nic
 const MSG_PLAYER_LEAVE := "player_leave"          # хост -> все: {id}
 const MSG_PLAYER_STATE := "player_state"          # клиент -> хост: {x, y, z, rot_y, on_ground}
 const MSG_PLAYER_STATE_BCAST := "player_state_bcast"  # хост -> все: {id, x, y, z, rot_y}
+const MSG_BLOCK_STATE := "block_state"            # хост -> все: движущиеся блоки/поезда
 const MSG_WORLD_RELOAD := "world_reload"          # хост -> все: {blocks, scripts, entities, keep_players}
 const MSG_KICK := "kick"                          # хост -> клиент: {reason}
 

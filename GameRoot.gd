@@ -93,6 +93,13 @@ var net_bcast_timer := 0.0
 var net_bcast_interval := 0.05    # 20 Гц - рассылка позиций хоста
 var net_send_timer := 0.0
 var net_send_interval := 0.04     # 25 Гц - отправка позиции клиента
+# Синхронизация движущихся блоков (поезда, платформы, серверные скрипты).
+# Хост сравнивает трансформы с прошлым тиком и рассылает только изменения;
+# гости плавно подтягивают блоки к последней присланной позе.
+const NET_BLOCK_INTERVAL := 0.1
+var net_block_timer := 0.0
+var _net_block_cache: Dictionary = {}
+var _net_block_targets: Dictionary = {}
 var _net_welcomed := false
 # Ожидание подключения при Join. ENet на недоступный адрес может «молчать»
 # десятки секунд, а игрок всё это время видит пустой мир и думает, что
@@ -281,6 +288,10 @@ func _process(delta):
 				"look_pitch": pitch,
 				"speed": speed01
 			}, true)
+	if NetworkManager.is_host:
+		_broadcast_block_state(delta)
+	else:
+		_apply_block_state(delta)
 
 # ---------------------------------------------------------------- мир
 
@@ -1160,6 +1171,9 @@ func _on_net_message(sender: int, msg: String, data: Dictionary):
 					bool(data.get("sitting", false)),
 					float(data.get("look_pitch", 0.0)),
 					float(data.get("speed", -1.0)))
+		NetProtocol.MSG_BLOCK_STATE:
+			if not NetworkManager.is_host:
+				_on_block_state(data)
 
 func _on_hello(sender: int, data: Dictionary):
 	if not NetworkManager.is_host:
@@ -1421,6 +1435,171 @@ func _broadcast_player_states():
 			"look_pitch": float(s.get("look_pitch", 0.0)),
 			"speed": float(s.get("speed", -1.0))
 		}, true)
+
+# ---------------------------------------------------------------- block sync ---
+# Серверные скрипты и PhysicsMove двигают блоки только у хоста. Гости получают
+# изменения трансформов и плавно догоняют их; для RigidBody также передаётся
+# скорость, чтобы игрок на сиденье ехал вместе с поездом.
+
+func _transform_to_array(xf: Transform3D) -> Array:
+	var b := xf.basis
+	return [
+		b.x.x, b.x.y, b.x.z,
+		b.y.x, b.y.y, b.y.z,
+		b.z.x, b.z.y, b.z.z,
+		xf.origin.x, xf.origin.y, xf.origin.z,
+	]
+
+func _transform_from_array(values) -> Transform3D:
+	if not (values is Array) or values.size() < 12:
+		return Transform3D.IDENTITY
+	var b := Basis(
+		Vector3(float(values[0]), float(values[1]), float(values[2])),
+		Vector3(float(values[3]), float(values[4]), float(values[5])),
+		Vector3(float(values[6]), float(values[7]), float(values[8])))
+	return Transform3D(b, Vector3(float(values[9]), float(values[10]), float(values[11])))
+
+func _broadcast_block_state(delta: float) -> void:
+	net_block_timer += delta
+	if net_block_timer < NET_BLOCK_INTERVAL:
+		return
+	net_block_timer = 0.0
+	if _world_blocks.is_empty():
+		return
+	# Первый тик только запоминает исходные позы: снапшот мира уже прислал их.
+	if _net_block_cache.is_empty():
+		var seen0 := {}
+		for raw_id in _world_blocks:
+			var block0 = _world_blocks[raw_id]
+			if not (block0 is Node3D) or not is_instance_valid(block0):
+				continue
+			var entry0 := _body_state(block0)
+			var key0 := str(entry0.get("key", ""))
+			if key0.is_empty() or seen0.has(key0):
+				continue
+			seen0[key0] = true
+			_net_block_cache[key0] = {"t": entry0.get("t"), "v": entry0.get("v")}
+		return
+	var items: Array = []
+	var seen := {}
+	for raw_id in _world_blocks:
+		var block = _world_blocks[raw_id]
+		if not (block is Node3D) or not is_instance_valid(block):
+			continue
+		var entry := _body_state(block)
+		var key := str(entry.get("key", ""))
+		if key.is_empty() or seen.has(key):
+			continue
+		seen[key] = true
+		var xf: Transform3D = entry.get("t")
+		var old = _net_block_cache.get(key, null)
+		if old is Dictionary:
+			var old_xf: Transform3D = old.get("t", xf)
+			if old_xf.is_equal_approx(xf):
+				continue
+		var velocity: Vector3 = entry.get("v", Vector3.ZERO)
+		_net_block_cache[key] = {"t": xf, "v": velocity}
+		items.append({
+			"id": str(raw_id),
+			"k": str(entry.get("kind", "block")),
+			"t": _transform_to_array(xf),
+			"v": [velocity.x, velocity.y, velocity.z],
+		})
+		# Один пакет не должен разрастаться бесконечно; остальное уйдёт
+		# следующим тиком, потому что кэш для этих блоков ещё старый.
+		if items.size() >= 350:
+			break
+	if not items.is_empty():
+		NetworkManager.broadcast(NetProtocol.MSG_BLOCK_STATE, {"items": items}, true)
+
+# Сварная сборка (поезд) имеет ОДНО RigidBody3D на много блоков. Шлём позу
+# тела один раз, а не по пакету на каждый блок; гости двигают тело, и все
+# дочерние меши едут вместе с ним.
+func _body_state(block: Node) -> Dictionary:
+	if block.has_meta("physics_body"):
+		var body = block.get_meta("physics_body")
+		if body is RigidBody3D and is_instance_valid(body):
+			return {
+				"key": "b" + str((body as Node).get_instance_id()),
+				"kind": "body",
+				"t": (body as Node3D).global_transform,
+				"v": (body as RigidBody3D).linear_velocity,
+			}
+	return {
+		"key": "k" + str((block as Node).get_instance_id()),
+		"kind": "block",
+		"t": (block as Node3D).global_transform,
+		"v": Vector3.ZERO,
+	}
+
+func _on_block_state(data: Dictionary) -> void:
+	var items = data.get("items", [])
+	if not (items is Array):
+		return
+	for raw in items:
+		if not (raw is Dictionary):
+			continue
+		var item: Dictionary = raw
+		var key := str(item.get("id", ""))
+		if key.is_empty() or not _world_blocks.has(key):
+			continue
+		var xf := _transform_from_array(item.get("t", []))
+		var values = item.get("v", [])
+		var velocity := Vector3.ZERO
+		if values is Array and values.size() >= 3:
+			velocity = Vector3(float(values[0]), float(values[1]), float(values[2]))
+		_net_block_targets[key] = {
+			"t": xf,
+			"v": velocity,
+			"body": str(item.get("k", "block")) == "body",
+			"at": Time.get_ticks_msec(),
+		}
+
+func _apply_block_state(delta: float) -> void:
+	if _net_block_targets.is_empty():
+		return
+	var weight := clampf(delta * 18.0, 0.2, 1.0)
+	var now := Time.get_ticks_msec()
+	var finished: Array = []
+	for key in _net_block_targets.keys():
+		var block = _world_blocks.get(key, null)
+		if not (block is Node3D) or not is_instance_valid(block):
+			finished.append(key)
+			continue
+		var info: Dictionary = _net_block_targets[key]
+		var target: Transform3D = info.get("t", (block as Node3D).global_transform)
+		var is_body := bool(info.get("body", false))
+		var body = null
+		if block.has_meta("physics_body"):
+			body = block.get_meta("physics_body")
+			if not (body is RigidBody3D) or not is_instance_valid(body):
+				body = null
+		# Хост перестал присылать обновления (остановился): фиксируем
+		# последнюю позу и гасим скорость, иначе тело уедет по инерции.
+		if now - int(info.get("at", now)) > 700:
+			if body is RigidBody3D:
+				(body as Node3D).global_transform = target
+				(body as RigidBody3D).linear_velocity = Vector3.ZERO
+			finished.append(key)
+			continue
+		if is_body and body is RigidBody3D:
+			var current: Transform3D = (body as Node3D).global_transform
+			if current.origin.distance_squared_to(target.origin) < 0.0004:
+				(body as Node3D).global_transform = target
+			else:
+				(body as Node3D).global_transform = current.interpolate_with(target, weight)
+			(body as RigidBody3D).linear_velocity = info.get("v", Vector3.ZERO)
+			(body as RigidBody3D).sleeping = false
+			continue
+		var node := block as Node3D
+		var cur := node.global_transform
+		if cur.origin.distance_squared_to(target.origin) < 0.0004:
+			node.global_transform = target
+			finished.append(key)
+		else:
+			node.global_transform = cur.interpolate_with(target, weight)
+	for key in finished:
+		_net_block_targets.erase(key)
 
 # ---------------------------------------------------------------- helpers
 
