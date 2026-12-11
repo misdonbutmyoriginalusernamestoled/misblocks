@@ -3,7 +3,7 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="MisBlocks"
            Manufacturer="MisBlocks"
-           Version="0.7.73.0"
+           Version="0.7.74.0"
            UpgradeCode="F7D7D3D2-1A8E-4B63-9E25-9D1D3B4A11A1"
            Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of MisBlocks is already installed." />

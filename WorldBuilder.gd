@@ -32,7 +32,7 @@ static var pending_world_blocks: Array = []
 #
 # Версию поднимать, если меняется логика материалов/геометрии скульптур:
 # старые файлы тогда просто перестают находиться.
-const SCULPT_CACHE_VERSION := 1
+const SCULPT_CACHE_VERSION := 2
 static var _sculpture_mesh_cache: Dictionary = {}
 
 static func sculpture_cache_path(ops: Array, use_single: bool, center: Vector3) -> String:
@@ -352,6 +352,10 @@ static func _rebuild_sculpture_runtime(block: MeshInstance3D) -> void:
 	root.visible = false
 	scene.add_child(root)
 	await scene.get_tree().process_frame
+	# CSG перестраивает дерево не всегда за один кадр: при большой скульптуре
+	# один кадр давал «рваные» шевроны на union-поверхностях. Ждём ещё кадр,
+	# чтобы bake брал полностью готовую геометрию.
+	await scene.get_tree().process_frame
 	var final_baked: ArrayMesh = root.bake_static_mesh()
 	root.queue_free()
 	if final_baked == null or final_baked.get_surface_count() == 0:
@@ -453,6 +457,7 @@ static func _rebuild_sculpture_runtime(block: MeshInstance3D) -> void:
 		piece.operation = CSGShape3D.OPERATION_INTERSECTION
 		comb.visible = false
 		scene.add_child(comb)
+		await scene.get_tree().process_frame
 		await scene.get_tree().process_frame
 		var part_mesh: ArrayMesh = comb.bake_static_mesh()
 		comb.queue_free()
