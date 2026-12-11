@@ -783,6 +783,27 @@ func _rebuild_sculpture_geometry(block, metadata: Dictionary, serial: int = -1) 
 	return true
 
 func _deferred_rebuild_sculpture(block_id: String) -> void:
+	if block_id.is_empty():
+		return
+	_sculpt_rebuild_queue.append(block_id)
+	if _sculpt_rebuild_running:
+		return
+	_sculpt_rebuild_running = true
+	_process_sculpt_rebuild_queue()
+
+var _sculpt_rebuild_queue: Array = []
+var _sculpt_rebuild_running := false
+
+# One sculpture per frame: CSG building is expensive and running all queued
+# sculptures at once produced a visible 200-300 ms freeze on world load.
+func _process_sculpt_rebuild_queue() -> void:
+	while not _sculpt_rebuild_queue.is_empty():
+		var next_id := str(_sculpt_rebuild_queue.pop_front())
+		await get_tree().process_frame
+		await _rebuild_sculpture_one(next_id)
+	_sculpt_rebuild_running = false
+
+func _rebuild_sculpture_one(block_id: String) -> void:
 	var _perf_t0 := Time.get_ticks_msec()
 	var block = get_block_by_id(block_id)
 	if block == null or not block_metadata.has(block):
