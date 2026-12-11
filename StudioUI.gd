@@ -769,7 +769,11 @@ func _make_game_card(game: Dictionary) -> Control:
 	column.add_child(name_label)
 
 	var status := str(game.get("status", "pending"))
-	var status_label := _make_label(_status_text(status), 10, _status_color(status))
+	var draft_of := str(game.get("draftOf", ""))
+	var status_text := _status_text(status)
+	if status == "draft" and not draft_of.is_empty():
+		status_text = "Unpublished copy"
+	var status_label := _make_label(status_text, 10, _status_color(status))
 	column.add_child(status_label)
 
 	var id := str(game.get("_id", ""))
@@ -874,6 +878,9 @@ func _on_game_saved(message: String, game: Dictionary) -> void:
 	if gid != "" and str(game.get("status", "draft")) != "draft" \
 			and api != null and api.has_method("forget_draft_by_id"):
 		api.forget_draft_by_id(gid)
+	var merged_draft := str(game.get("mergedDraftId", ""))
+	if not merged_draft.is_empty() and api != null and api.has_method("forget_draft_by_id"):
+		api.forget_draft_by_id(merged_draft)
 	_set_games_status(message, false)
 	refresh()
 
@@ -945,6 +952,14 @@ func _on_game_downloaded(game: Dictionary, path: String) -> void:
 	var opened := bool(pm.load_project(path))
 	window.show()
 	if opened:
+		var gid := str(game.get("_id", ""))
+		var gstatus := str(game.get("status", ""))
+		if not gid.is_empty() and api != null:
+			if gstatus == "draft":
+				api.remember_draft(path, gid)
+				api.forget_source_game(path)
+			else:
+				api.remember_source_game(path, gid)
 		_set_games_status("Opened \"" + str(game.get("name", "world")) + "\" from the site.")
 	else:
 		_set_games_status("Could not open the downloaded world.", true)
@@ -1262,8 +1277,11 @@ func save_project_to_server(project_name: String, project_path: String) -> void:
 	var draft_id := ""
 	if api.has_method("draft_id_for"):
 		draft_id = str(api.draft_id_for(project_path))
+	var copy_of := ""
+	if draft_id.is_empty() and api.has_method("source_game_id_for"):
+		copy_of = str(api.source_game_id_for(project_path))
 	_pending_draft_path = project_path
-	api.save_project_draft(draft_id, game_name, "", world_path)
+	api.save_project_draft(draft_id, game_name, "", world_path, copy_of)
 
 func _write_current_world() -> String:
 	if editor == null or not editor.has_method("collect_project_data"):

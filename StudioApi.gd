@@ -177,11 +177,12 @@ func edit_game(game_id: String, game_name: String, description: String,
 # Сохранение проекта на сервер БЕЗ публикации. Создаёт или обновляет
 # черновик (status=draft) автора. game_id пустой — новый черновик.
 func save_project_draft(game_id: String, game_name: String,
-		description: String, world_path: String) -> void:
+		description: String, world_path: String, copy_of: String = "") -> void:
 	var fields := {
 		"name": game_name,
 		"description": description,
 		"gameId": game_id,
+		"copyOf": copy_of,
 	}
 	var files: Array = []
 	if not world_path.is_empty():
@@ -205,6 +206,29 @@ func remember_draft(project_path: String, game_id: String) -> void:
 	var cfg := ConfigFile.new()
 	cfg.load("user://studio_drafts.cfg")
 	cfg.set_value("drafts", draft_key(project_path), game_id)
+	cfg.save("user://studio_drafts.cfg")
+
+# Published game id for this local path: File -> Save creates an unpublished
+# copy of that game instead of an unrelated new project.
+func source_game_id_for(project_path: String) -> String:
+	var cfg := ConfigFile.new()
+	if cfg.load("user://studio_drafts.cfg") != OK:
+		return ""
+	return str(cfg.get_value("sources", draft_key(project_path), ""))
+
+func remember_source_game(project_path: String, game_id: String) -> void:
+	if project_path.is_empty() or game_id.is_empty():
+		return
+	var cfg := ConfigFile.new()
+	cfg.load("user://studio_drafts.cfg")
+	cfg.set_value("sources", draft_key(project_path), game_id)
+	cfg.save("user://studio_drafts.cfg")
+
+func forget_source_game(project_path: String) -> void:
+	var cfg := ConfigFile.new()
+	if cfg.load("user://studio_drafts.cfg") != OK:
+		return
+	cfg.erase_section_key("sources", draft_key(project_path))
 	cfg.save("user://studio_drafts.cfg")
 
 func forget_draft(project_path: String) -> void:
