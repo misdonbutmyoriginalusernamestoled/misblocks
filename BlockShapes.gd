@@ -91,6 +91,11 @@ static func create_collision_shape(shape_name: String, mesh: Mesh = null) -> Sha
 			return (cached as Shape3D).duplicate(true) as Shape3D
 		return cached
 	var shape := _build_collision_shape(shape_name, mesh)
+	if shape != null:
+		# Стандартный margin Godot (0.04) расширяет каждый блок на 4 см.
+		# На стыках рельсов это невидимые «губы», об которые спотыкается
+		# поезд. Уменьшаем зазор до 2 мм, визуальные размеры не меняются.
+		shape.margin = 0.002
 	if shape_name != "GapFill" and shape != null:
 		_shape_cache[shape_name] = shape
 	return shape
