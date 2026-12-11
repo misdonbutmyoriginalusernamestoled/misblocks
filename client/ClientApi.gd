@@ -22,6 +22,8 @@ signal game_loaded(game: Dictionary)
 signal game_failed(message: String)
 signal games_found(games: Array)
 signal games_failed(message: String)
+signal home_loaded(data: Dictionary)
+signal home_failed(message: String)
 signal world_downloaded(path: String)
 signal world_failed(message: String)
 signal action_done(message: String)
@@ -74,6 +76,10 @@ func search_games(base_url: String, query: String, token: String = "") -> void:
 	if not q.is_empty():
 		path += "?q=" + q.uri_encode()
 	_request_get(base_url, path, token, "search")
+
+# Домашний экран: живые сессии и друзья одним запросом.
+func fetch_home(base_url: String, token: String) -> void:
+	_request_get(base_url, "/api/client/home", token, "home")
 
 # Скачать файл мира в dest_path (user://…). Принимается только свой
 # /uploads/… — чужой или внешний URL от сервера не выполняем.
@@ -187,6 +193,11 @@ func _on_request_completed(result: int, response_code: int,
 		var games = data.get("games", [])
 		games_found.emit(games if games is Array else [])
 		return
+	if kind == "home":
+		_kind = ""
+		_cleanup()
+		home_loaded.emit(data)
+		return
 	if kind == "action":
 		_kind = ""
 		_cleanup()
@@ -209,6 +220,8 @@ func _fail_kind(kind: String, message: String) -> void:
 			game_failed.emit(message)
 		"search":
 			games_failed.emit(message)
+		"home":
+			home_failed.emit(message)
 		"world":
 			world_failed.emit(message)
 		"action":

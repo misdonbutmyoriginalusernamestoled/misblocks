@@ -44,6 +44,11 @@ var _search_edit: LineEdit
 var _search_button: Button
 var _search_results: VBoxContainer
 var _search_status: Label
+var _sessions_list: VBoxContainer
+var _friends_list: VBoxContainer
+var _home_status: Label
+var _join_code_edit: LineEdit
+var _home_timer: Timer
 var _login_panel: VBoxContainer
 var _login_name: LineEdit
 var _login_pass: LineEdit
@@ -72,6 +77,8 @@ func _ready() -> void:
 	api.game_failed.connect(_on_game_failed)
 	api.games_found.connect(_on_games_found)
 	api.games_failed.connect(_on_games_failed)
+	api.home_loaded.connect(_on_home_loaded)
+	api.home_failed.connect(_on_home_failed)
 	api.world_downloaded.connect(_on_world_ready)
 	api.world_failed.connect(_on_world_failed)
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
@@ -188,6 +195,12 @@ func _build_ui() -> void:
 	settings_button.pressed.connect(_open_settings)
 	_buttons.add_child(settings_button)
 	column.add_child(_buttons)
+
+	_home_timer = Timer.new()
+	_home_timer.wait_time = 15.0
+	_home_timer.one_shot = false
+	_home_timer.timeout.connect(_refresh_home_if_visible)
+	add_child(_home_timer)
 
 	_start_bar_animation()
 
@@ -308,6 +321,34 @@ func _make_home_panel() -> VBoxContainer:
 	_search_results.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.add_child(_search_results)
 	box.add_child(scroll)
+
+	box.add_child(UiKit.make_label("Friends", 13, Color(0.8, 0.9, 0.8)))
+	_friends_list = UiKit.make_box(4)
+	_friends_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.add_child(_friends_list)
+
+	box.add_child(UiKit.make_label("Live sessions", 13, Color(0.8, 0.9, 0.8)))
+	_sessions_list = UiKit.make_box(4)
+	_sessions_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.add_child(_sessions_list)
+
+	box.add_child(UiKit.make_label("Join by code", 13, Color(0.8, 0.9, 0.8)))
+	var code_row := HBoxContainer.new()
+	code_row.add_theme_constant_override("separation", 8)
+	_join_code_edit = UiKit.make_edit("6-character session code")
+	_join_code_edit.max_length = 6
+	_join_code_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_join_code_edit.text_submitted.connect(func(_text: String) -> void: _join_code_pressed())
+	code_row.add_child(_join_code_edit)
+	var connect_button := UiKit.make_button("Connect", 30)
+	connect_button.pressed.connect(_join_code_pressed)
+	code_row.add_child(connect_button)
+	box.add_child(code_row)
+
+	_home_status = UiKit.make_label("", 11)
+	_home_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_home_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	box.add_child(_home_status)
 	return box
 
 func _run_search() -> void:
@@ -362,11 +403,151 @@ func _launch_game(game_id: String, title: String) -> void:
 		return
 	session.pending_game_id = game_id
 	session.pending_join_code = ""
+	if _home_timer != null:
+		_home_timer.stop()
 	_home_panel.visible = false
 	_buttons.visible = false
 	_busy = true
 	_set_status("Opening \"" + title + "\"…", "")
 	api.fetch_game(str(session.site_url), game_id, str(session.token))
+
+# ---------------------------------------------------------------- сессии/друзья
+
+func _refresh_home_if_visible() -> void:
+	if _busy or (_search_status != null and _search_status.text == "Searching…"):
+		return
+	if _home_panel != null and _home_panel.visible and session != null and session.is_signed_in():
+		_load_home()
+
+func _load_home() -> void:
+	if session == null or not session.is_signed_in():
+		return
+	api.fetch_home(str(session.site_url), str(session.token))
+
+func _on_home_loaded(data: Dictionary) -> void:
+	var sessions = data.get("sessions", [])
+	var friends = data.get("friends", [])
+	_render_sessions(sessions if sessions is Array else [])
+	_render_friends(friends if friends is Array else [])
+	if _home_status != null:
+		_home_status.text = ""
+
+func _on_home_failed(message: String) -> void:
+	if _home_status != null:
+		_home_status.text = message
+
+func _clear_list(list: VBoxContainer) -> void:
+	if list == null:
+		return
+	for child in list.get_children():
+		list.remove_child(child)
+		child.queue_free()
+
+func _render_sessions(sessions: Array) -> void:
+	_clear_list(_sessions_list)
+	if _sessions_list == null:
+		return
+	if sessions.is_empty():
+		_sessions_list.add_child(UiKit.make_label("No live sessions right now.", 11))
+		return
+	for raw in sessions:
+		if not (raw is Dictionary):
+			continue
+		var item: Dictionary = raw
+		var code := str(item.get("code", "")).strip_edges().to_upper()
+		if code.is_empty():
+			continue
+		var host := str(item.get("host", "Player"))
+		var game := str(item.get("gameName", "")).strip_edges()
+		if game.is_empty():
+			game = str(item.get("projectName", "")).strip_edges()
+		if game.is_empty():
+			game = "a world"
+		var players := int(item.get("players", 1))
+		var maximum := int(item.get("maxPlayers", 16))
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 8)
+		var text := UiKit.make_label(host + " · " + game + "  " + str(players) + "/" + str(maximum), 12)
+		text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		text.clip_text = true
+		row.add_child(text)
+		var join := UiKit.make_button("Join", 28)
+		join.pressed.connect(_join_session_code.bind(code))
+		row.add_child(join)
+		_sessions_list.add_child(row)
+
+func _render_friends(friends: Array) -> void:
+	_clear_list(_friends_list)
+	if _friends_list == null:
+		return
+	if friends.is_empty():
+		_friends_list.add_child(UiKit.make_label("No friends yet. Add them on the website profile.", 11))
+		return
+	for raw in friends:
+		if not (raw is Dictionary):
+			continue
+		var friend: Dictionary = raw
+		var name := str(friend.get("username", "Player"))
+		var online := bool(friend.get("online"))
+		var playing := bool(friend.get("playing"))
+		var code := str(friend.get("sessionCode", "")).strip_edges().to_upper()
+		var game := str(friend.get("gameName", "")).strip_edges()
+		var status := "Offline"
+		if playing:
+			status = "Playing " + (game if not game.is_empty() else "a world")
+		elif online:
+			status = "Online"
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 8)
+		var text := UiKit.make_label(name + " · " + status, 12,
+				Color(0.75, 0.9, 0.75) if online else Color(0.6, 0.6, 0.6))
+		text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		text.clip_text = true
+		row.add_child(text)
+		if playing and not code.is_empty():
+			var join := UiKit.make_button("Join", 28)
+			join.pressed.connect(_join_session_code.bind(code))
+			row.add_child(join)
+		_friends_list.add_child(row)
+
+func _join_code_pressed() -> void:
+	if _join_code_edit == null:
+		return
+	_join_session_code(_join_code_edit.text)
+
+# Подключение по коду: адрес хоста и relay спрашивает сайт, поэтому вводить
+# IP не нужно. Это и есть «автоподключение» по кнопке Join у друга/сессии.
+func _join_session_code(code: String) -> void:
+	if session == null or not session.is_signed_in():
+		return
+	if _busy:
+		return
+	var clean := code.strip_edges().to_upper()
+	var valid := clean.length() == 6
+	if valid:
+		for i in clean.length():
+			var c := clean.unicode_at(i)
+			if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90)):
+				valid = false
+				break
+	if not valid:
+		if _home_status != null:
+			_home_status.text = "A session code is 6 letters or digits."
+		return
+	session.pending_join_code = clean
+	if _home_timer != null:
+		_home_timer.stop()
+	_home_panel.visible = false
+	if _login_panel != null:
+		_login_panel.visible = false
+	_buttons.visible = false
+	_busy = true
+	_set_status("Finding the session…", "Code " + clean)
+	if not session.join_resolved.is_connected(_on_join_resolved):
+		session.join_resolved.connect(_on_join_resolved, CONNECT_ONE_SHOT)
+	if not session.join_failed.is_connected(_on_join_failed):
+		session.join_failed.connect(_on_join_failed, CONNECT_ONE_SHOT)
+	session.resolve_join(clean)
 
 # ---------------------------------------------------------------- настройки
 
@@ -521,6 +702,8 @@ func _boot() -> void:
 	_set_status("Starting…", "")
 	_buttons.visible = false
 	_close_settings()
+	if _home_timer != null:
+		_home_timer.stop()
 	if _home_panel != null:
 		_home_panel.visible = false
 	if _login_panel != null:
@@ -549,6 +732,8 @@ func _boot() -> void:
 func _require_sign_in() -> void:
 	_busy = false
 	_close_bar()
+	if _home_timer != null:
+		_home_timer.stop()
 	if _home_panel != null:
 		_home_panel.visible = false
 	if _login_panel != null:
@@ -578,6 +763,8 @@ func _set_status(text: String, detail: String) -> void:
 func _fail(text: String, detail: String = "") -> void:
 	_busy = false
 	_close_bar()
+	if _home_timer != null:
+		_home_timer.stop()
 	if _home_panel != null:
 		_home_panel.visible = false
 	if _login_panel != null:
@@ -765,4 +952,6 @@ func _show_home() -> void:
 		_login_panel.visible = false
 	if _home_panel != null:
 		_home_panel.visible = true
-		_run_search()
+		_load_home()
+	if _home_timer != null:
+		_home_timer.start()
