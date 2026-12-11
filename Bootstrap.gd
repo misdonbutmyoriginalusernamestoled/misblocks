@@ -91,9 +91,9 @@ func _start_normal() -> void:
 	var session = get_node_or_null("/root/ClientSession")
 	if session != null:
 		client = bool(session.client_mode)
-	# 60 FPS для редактора и клиента: на ноутбуке 180 FPS при OBS-записи
-	# давал длинные подвисания; 60 FPS достаточно для обоих режимов.
-	Engine.max_fps = 60
+	# 180 FPS для редактора и клиента: потолок поднят по просьбе игроков,
+	# чтобы на 144–180 Гц мониторах не было искусственного ограничения.
+	Engine.max_fps = 180
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	# Смена сцены здесь штатная: не даём CrashGuard принять её за падение.
 	CrashGuardGDScript.begin_scene_switch()
