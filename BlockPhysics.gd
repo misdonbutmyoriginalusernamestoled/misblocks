@@ -245,7 +245,13 @@ static func _world_size(block: MeshInstance3D) -> Vector3:
 static func _collision_shape_for_size(shape_name: String, mesh: Mesh, size: Vector3) -> Shape3D:
 	var shape := BlockShapes.create_collision_shape(shape_name, mesh)
 	if shape is BoxShape3D:
-		(shape as BoxShape3D).size = size
+		# 1 см запаса на стыках: визуальные блоки остаются вплотную, а
+		# коллизии соседних полов/рельсов больше не образуют невидимые
+		# «губы», за которые цепляется передняя часть поезда.
+		(shape as BoxShape3D).size = Vector3(
+			maxf(size.x - 0.01, 0.02),
+			maxf(size.y - 0.01, 0.02),
+			maxf(size.z - 0.01, 0.02))
 	elif shape is SphereShape3D:
 		(shape as SphereShape3D).radius = maxf(maxf(size.x, size.y), size.z) * 0.5
 	elif shape is CylinderShape3D:
