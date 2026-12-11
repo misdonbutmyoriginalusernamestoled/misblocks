@@ -44,6 +44,11 @@ var _search_edit: LineEdit
 var _search_button: Button
 var _search_results: VBoxContainer
 var _search_status: Label
+var _login_panel: VBoxContainer
+var _login_name: LineEdit
+var _login_pass: LineEdit
+var _login_button: Button
+var _login_status: Label
 var _settings_layer: Control
 var _settings_panel: PanelContainer
 
@@ -165,6 +170,10 @@ func _build_ui() -> void:
 	_home_panel.visible = false
 	column.add_child(_home_panel)
 
+	_login_panel = _make_login_panel()
+	_login_panel.visible = false
+	column.add_child(_login_panel)
+
 	_buttons = HBoxContainer.new()
 	_buttons.alignment = BoxContainer.ALIGNMENT_CENTER
 	_buttons.add_theme_constant_override("separation", 10)
@@ -204,6 +213,65 @@ func _finish_bar() -> void:
 		.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
 	await tween.finished
 	await get_tree().create_timer(0.25).timeout
+
+# ---------------------------------------------------------------- вход
+
+# Вход прямо в клиенте. Нужен там, где ссылка misblocks://play не открывает
+# приложение (Android): иначе клиент навсегда остаётся на «Sign in to play»,
+# а поиск игр так и не появляется.
+func _make_login_panel() -> VBoxContainer:
+	var box := UiKit.make_box(8)
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+
+	var caption := UiKit.make_label("Sign in to MisBlocks", 14, Color(0.85, 0.92, 0.85))
+	caption.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	box.add_child(caption)
+
+	var hint := UiKit.make_label("Use the same account as on misblocks.ru.", 11)
+	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	box.add_child(hint)
+
+	box.add_child(UiKit.make_label("Username", 11))
+	_login_name = UiKit.make_edit("Username")
+	_login_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.add_child(_login_name)
+
+	box.add_child(UiKit.make_label("Password", 11))
+	_login_pass = UiKit.make_edit("Password", true)
+	_login_pass.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_login_pass.text_submitted.connect(func(_text: String) -> void: _try_login())
+	box.add_child(_login_pass)
+
+	_login_button = UiKit.make_button("Log In", 32)
+	_login_button.pressed.connect(_try_login)
+	box.add_child(_login_button)
+
+	_login_status = UiKit.make_label("", 11, Color(0.9, 0.6, 0.5))
+	_login_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_login_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	box.add_child(_login_status)
+	return box
+
+func _try_login() -> void:
+	if session == null:
+		return
+	var nick := _login_name.text.strip_edges() if _login_name != null else ""
+	var secret := _login_pass.text if _login_pass != null else ""
+	if nick.is_empty() or secret.is_empty():
+		_set_login_status("Enter your username and password.", true)
+		return
+	_login_button.disabled = true
+	_set_login_status("Signing in…", false)
+	_set_status("Signing in…", "")
+	api.login(str(session.site_url), nick, secret)
+
+func _set_login_status(text: String, is_error: bool) -> void:
+	if _login_status == null:
+		return
+	_login_status.text = text
+	_login_status.add_theme_color_override("font_color",
+			Color(0.9, 0.6, 0.5) if is_error else Color(0.75, 0.78, 0.75))
 
 # ---------------------------------------------------------------- дом
 
@@ -455,11 +523,13 @@ func _boot() -> void:
 	_close_settings()
 	if _home_panel != null:
 		_home_panel.visible = false
+	if _login_panel != null:
+		_login_panel.visible = false
 	if _bar_track != null:
 		_bar_track.visible = true
 	_start_bar_animation()
-	# Ссылка Play! несёт одноразовый код: меняем его на сессию. Своего экрана
-	# логина у клиента нет — вход происходит на сайте.
+	# Ссылка Play! несёт одноразовый код: меняем его на сессию. Если ссылки
+	# нет, ниже показываем форму входа прямо в клиенте.
 	if not str(session.pending_code).is_empty():
 		_set_status("Signing in with your MisBlocks account…", "")
 		var code := str(session.pending_code)
@@ -474,20 +544,26 @@ func _boot() -> void:
 		session.write_log("Play: no saved account — sign-in required\n")
 		_require_sign_in()
 
-# Клиент не играет гостем: вход только через сайт. Здесь — экран ожидания
-# входа, а не автозапуск мира.
+# Клиент не играет гостем. На Android ссылка misblocks://play не открывает
+# приложение, поэтому форма входа должна быть здесь же.
 func _require_sign_in() -> void:
 	_busy = false
 	_close_bar()
 	if _home_panel != null:
 		_home_panel.visible = false
-	_set_status("Sign in to play", "Open misblocks.ru, sign in, then press Play! on a game.")
+	if _login_panel != null:
+		_login_panel.visible = true
+	if _login_button != null:
+		_login_button.disabled = false
+	_set_status("Sign in to play", "Use your MisBlocks account to search and launch games.")
 	if _detail != null:
 		_detail.add_theme_color_override("font_color", Color(0.62, 0.72, 0.64))
-	print("🎮 Client: no account session — waiting for sign-in on the site")
+	print("🎮 Client: no account session — sign-in required")
 	_retry_button.visible = true
 	_site_button.visible = true
 	_buttons.visible = true
+	if _login_name != null:
+		_login_name.grab_focus()
 
 func _open_site() -> void:
 	var url := str(session.site_url) if session != null else "https://misblocks.ru"
@@ -504,6 +580,8 @@ func _fail(text: String, detail: String = "") -> void:
 	_close_bar()
 	if _home_panel != null:
 		_home_panel.visible = false
+	if _login_panel != null:
+		_login_panel.visible = false
 	if _detail != null:
 		_detail.add_theme_color_override("font_color", Color(0.9, 0.6, 0.5))
 	_set_status(text, detail)
@@ -518,13 +596,28 @@ func _close_bar() -> void:
 # ---------------------------------------------------------------- аккаунт
 
 func _on_login_ok(data: Dictionary) -> void:
+	if _login_panel != null:
+		_login_panel.visible = false
+	if _login_button != null:
+		_login_button.disabled = false
+	_set_login_status("", false)
+	if _login_pass != null:
+		_login_pass.text = ""
 	if session != null:
 		session.apply_login(data)
 	_busy = false
 	_after_account()
 
 func _on_login_fail(message: String) -> void:
-	_fail("Could not sign in.", message)
+	_busy = false
+	if _login_panel != null:
+		_login_panel.visible = true
+	if _login_button != null:
+		_login_button.disabled = false
+	_set_login_status(message, true)
+	_set_status("Could not sign in.", message)
+	if _detail != null:
+		_detail.add_theme_color_override("font_color", Color(0.9, 0.6, 0.5))
 
 func _on_profile_ok(data: Dictionary) -> void:
 	if session != null:
@@ -668,6 +761,8 @@ func _show_home() -> void:
 	_retry_button.visible = false
 	_site_button.visible = true
 	_buttons.visible = true
+	if _login_panel != null:
+		_login_panel.visible = false
 	if _home_panel != null:
 		_home_panel.visible = true
 		_run_search()
