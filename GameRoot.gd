@@ -1507,7 +1507,7 @@ func _broadcast_block_state(delta: float) -> void:
 		})
 		# Один пакет не должен разрастаться бесконечно; остальное уйдёт
 		# следующим тиком, потому что кэш для этих блоков ещё старый.
-		if items.size() >= 350:
+		if items.size() >= 100:
 			break
 	if not items.is_empty():
 		NetworkManager.broadcast(NetProtocol.MSG_BLOCK_STATE, {"items": items}, true)
