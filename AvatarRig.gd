@@ -52,6 +52,9 @@ const ACCESSORY_FILES := {
 	"mask": {"bandana": "mask-bandana", "visor": "mask-visor"},
 	"back": {"backpack": "back-backpack", "wings": "back-wings"},
 }
+# Some art was drawn facing the opposite way. Keep the correction here so the
+# original project files stay untouched.
+const ACCESSORY_YAW := {"hat:crown": PI}
 var accessory_nodes: Array = []
 static var _accessory_cache: Dictionary = {}
 
@@ -364,6 +367,7 @@ func apply_accessories(accessories: Dictionary) -> void:
 		equipped.append(category + "=" + value)
 		var holder := Node3D.new()
 		holder.name = "Accessory_" + category
+		holder.rotation.y = float(ACCESSORY_YAW.get(category + ":" + value, 0.0))
 		anchor.add_child(holder)
 		for b in blocks:
 			if typeof(b) != TYPE_DICTIONARY:
