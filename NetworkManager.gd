@@ -25,6 +25,9 @@ signal message_received(sender_id: int, msg: String, data: Dictionary)
 
 var is_host := false
 var my_id := 0
+# True if the peer that is stopping had other players connected. ClientSession
+# uses it to keep the site session/relay alive for host migration.
+var had_peers := false
 # true, пока сеть останавливается по нашей инициативе (Leave Server,
 # Disconnect, Quit). В этом случае «сервер отключился» — не новость:
 # игрок сам вышел, и показывать «Host left» не нужно.
@@ -35,6 +38,7 @@ var nick := "Player"
 
 func host(port: int = NetProtocol.DEFAULT_PORT, max_players: int = NetProtocol.MAX_PLAYERS) -> Error:
 	intentional_stop = false
+	had_peers = false
 	_teardown()
 	var peer := ENetMultiplayerPeer.new()
 	var err := peer.create_server(port, max_players)
@@ -51,6 +55,7 @@ func host(port: int = NetProtocol.DEFAULT_PORT, max_players: int = NetProtocol.M
 
 func join(ip: String, port: int = NetProtocol.DEFAULT_PORT) -> Error:
 	intentional_stop = false
+	had_peers = false
 	_teardown()
 	var host := ip.strip_edges()
 	# ENet не понимает адрес в квадратных скобках IPv6 и IPv6-mapped вид.
@@ -74,6 +79,8 @@ func join(ip: String, port: int = NetProtocol.DEFAULT_PORT) -> Error:
 
 func stop():
 	intentional_stop = true
+	if is_networked():
+		had_peers = multiplayer.get_peers().size() > 0
 	_teardown()
 
 func _teardown():

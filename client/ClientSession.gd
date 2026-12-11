@@ -4,6 +4,8 @@ signal session_ready(code: String)
 signal session_failed(message: String)
 signal join_resolved(host: String, port: int, game_id: String, game_name: String)
 signal join_failed(message: String)
+signal takeover_ready(code: String)
+signal takeover_failed(message: String)
 # Не удалось передать ссылку уже запущенному клиенту (порт занят чужим
 # процессом или тот не ответил). Bootstrap по этому сигналу запускается
 # обычным образом, а не остаётся с пустым окном.
@@ -40,7 +42,7 @@ const DEFAULT_PORT := 4242
 
 # Метка сборки клиента. Печатается в консоль и видна в меню: по ней сразу
 # понятно, свежая ли версия запущена, — иначе легко тестировать старый exe.
-const CLIENT_BUILD := "0.7 client-b168"
+const CLIENT_BUILD := "0.7 client-b169"
 const LOG_MAX_BYTES := 262144
 
 # Режим приложения: true — запущен игровой клиент, false — редактор.
@@ -86,6 +88,10 @@ var pending_code := ""
 # Код живой сессии из ссылки misblocks://join?code=XXXXXX: клиент находит
 # адрес хоста через сайт и подключается к чужому миру.
 var pending_join_code := ""
+# Прямой адрес хоста и relay-запасной путь. Клиент сначала пробует прямой
+# адрес (пинг ниже), а при неудаче автоматически переходит на relay.
+var join_fallback_host := ""
+var join_fallback_port := 0
 # Код сессии, которую поднимает этот клиент (показывается игрокам и сайту).
 var session_code := ""
 # Код чужой сессии, к которой мы подключились: сайт показывает друзьям
@@ -890,7 +896,18 @@ func stop_session(remove: bool = true) -> void:
 	var code := session_code
 	session_code = ""
 	joined_session_code = ""
-	if remove and not code.is_empty() and is_signed_in():
+	# Host with guests: keep the site session and relay alive for a short
+	# takeover by another player. They expire by TTL/idle if nobody takes over.
+	var keep_for_migration := false
+	if remove and NetworkManager != null:
+		# had_peers is captured by NetworkManager.stop() before the peer is
+		# torn down; is_host is already false by the time this runs.
+		keep_for_migration = bool(NetworkManager.had_peers)
+		if NetworkManager.is_host and NetworkManager.multiplayer != null \
+				and NetworkManager.multiplayer.multiplayer_peer != null:
+			keep_for_migration = keep_for_migration \
+					or NetworkManager.multiplayer.get_peers().size() > 0
+	if remove and not keep_for_migration and not code.is_empty() and is_signed_in():
 		_api_call(HTTPClient.METHOD_DELETE, "/api/sessions/" + code, {}, "delete")
 	_send_presence()
 
@@ -1006,6 +1023,18 @@ func resolve_join(code: String) -> void:
 		return
 	_api_call(HTTPClient.METHOD_GET, "/api/sessions/" + clean, {}, "resolve")
 
+# Забрать сессию после выхода старого хоста. Сайт меняет host и отдаёт
+# relay-данные; клиент поднимает ENet-сервер на local_port и локальный relay.
+func takeover_session(code: String, local_port: int) -> void:
+	var clean := code.strip_edges().to_upper()
+	if not _looks_like_session_code(clean) or local_port <= 0:
+		takeover_failed.emit("Could not take over the session.")
+		return
+	_session_port = local_port
+	_api_call(HTTPClient.METHOD_POST, "/api/sessions/" + clean + "/takeover", {
+		"port": local_port,
+	}, "takeover")
+
 func _api_call(method: int, path: String, body: Dictionary, kind: String) -> void:
 	if _session_http != null and is_instance_valid(_session_http):
 		_session_http.queue_free()
@@ -1064,6 +1093,19 @@ func _on_session_response(result: int, response_code: int,
 				relay_port = beat_port
 				relay_token = beat_token
 				_start_relay_proxy()
+		"takeover":
+			session_code = str(data.get("code", "")).strip_edges().to_upper()
+			relay_host = str(data.get("relayHost", "")).strip_edges()
+			relay_port = int(data.get("relayPort", 0))
+			relay_token = str(data.get("relayToken", ""))
+			if not session_code.is_empty():
+				if _heartbeat_timer != null:
+					_heartbeat_timer.start()
+				_start_relay_proxy()
+				_send_presence()
+				takeover_ready.emit(session_code)
+			else:
+				takeover_failed.emit("The site did not return the session.")
 		"create":
 			var new_code := str(data.get("code", ""))
 			if new_code.is_empty():
@@ -1085,18 +1127,25 @@ func _on_session_response(result: int, response_code: int,
 			if host.is_empty() or port_value <= 0:
 				_on_session_error(kind, "The host address is missing.")
 				return
-			# Relay важнее прямого адреса: он работает через NAT/CGNAT.
 			var relay_port_value := int(data.get("relayPort", 0))
 			var relay_host_value := str(data.get("relayHost", "")).strip_edges()
+			# Прямой адрес — первый кандидат: на LAN/хорошем NAT он даёт
+			# меньший пинг. Relay остаётся запасным и обязательным для CGNAT.
+			join_fallback_host = ""
+			join_fallback_port = 0
 			if relay_port_value > 0 and not relay_host_value.is_empty():
-				host = relay_host_value
-				port_value = relay_port_value
-			else:
-				# Если хост в той же сети (или это второй клиент на этой же
-				# машине), идём по его локальному адресу: внешний IP в таком
-				# случае часто недоступен изнутри сети.
+				relay_host = relay_host_value
+				relay_port = relay_port_value
+				join_fallback_host = relay_host_value
+				join_fallback_port = relay_port_value
 				host = _prefer_local_host(host, str(data.get("localIp", "")),
 						str(data.get("yourIp", "")))
+			else:
+				host = _prefer_local_host(host, str(data.get("localIp", "")),
+						str(data.get("yourIp", "")))
+			if host.is_empty():
+				host = relay_host_value
+				port_value = relay_port_value
 			joined_session_code = str(data.get("code", "")).strip_edges().to_upper()
 			_send_presence()
 			join_resolved.emit(host, port_value, str(data.get("gameId", "")),
@@ -1131,6 +1180,8 @@ func _on_session_error(kind: String, message: String) -> void:
 			session_failed.emit(message)
 		"resolve":
 			join_failed.emit(message)
+		"takeover":
+			takeover_failed.emit(message)
 		_:
 			print("🎮 Session (", kind, "): ", message)
 

@@ -106,12 +106,23 @@ var _net_welcomed := false
 # карта не загрузилась. По таймауту честно сообщаем, что связи нет.
 var _join_timer: Timer = null
 const JOIN_TIMEOUT_SEC := 12.0
+# Прямой адрес пробуем быстро; если не вышло — relay.
+const DIRECT_JOIN_TIMEOUT_SEC := 4.0
+var _join_fallback_host := ""
+var _join_fallback_port := 0
+var _join_fallback_tried := false
 # После TCP-подключения хост присылает снапшот мира сразу. Если его нет
 # дольше этого времени, игрок видит пустую карту без объяснения причин —
 # лучше честно сказать, что мир не пришёл.
 const SNAPSHOT_TIMEOUT_SEC := 15.0
 const SNAPSHOT_CHUNK_CHARS := 12000
 var _awaiting_snapshot := false
+# Host migration: after the host leaves, the lowest remaining peer takes the
+# session over on the site and through the same relay; others reconnect.
+var _migration_running := false
+var _migration_code := ""
+var _migration_relay_host := ""
+var _migration_relay_port := 0
 # Куски снапшота: новый протокол режет большой JSON на пакеты, иначе
 # многотысячный мир мог не дойти одним RPC и игрок оставался в пустоте.
 var _snapshot_chunks: Array = []
@@ -938,6 +949,15 @@ func _on_session_failed(message: String) -> void:
 func join_game(ip: String, port: int):
 	if is_online:
 		return
+	var live := get_node_or_null("/root/ClientSession")
+	if live != null and not _join_fallback_tried and int(live.join_fallback_port) > 0 \
+			and not str(live.join_fallback_host).is_empty() \
+			and str(live.join_fallback_host) != ip:
+		_join_fallback_host = str(live.join_fallback_host)
+		_join_fallback_port = int(live.join_fallback_port)
+	else:
+		_join_fallback_host = ""
+		_join_fallback_port = 0
 	_awaiting_snapshot = false
 	var err = NetworkManager.join(ip, port)
 	if err != OK:
@@ -953,7 +973,9 @@ func join_game(ip: String, port: int):
 		if session != null and session.has_method("write_log"):
 			session.write_log("Join: connecting to %s:%d\n" % [ip, port])
 	_refresh_presence()
-	_start_join_timeout()
+	var timeout := DIRECT_JOIN_TIMEOUT_SEC if not _join_fallback_host.is_empty() \
+			and not _join_fallback_tried else JOIN_TIMEOUT_SEC
+	_start_join_timeout(timeout)
 
 func _start_join_timeout(duration: float = JOIN_TIMEOUT_SEC):
 	if _join_timer == null:
@@ -969,6 +991,9 @@ func _cancel_join_timeout():
 		_join_timer.stop()
 
 func _on_join_timeout():
+	# Прямой адрес мог быть недоступен: пробуем relay, не показывая ошибку.
+	if _try_join_fallback():
+		return
 	# Случай 1: подключились, но мир так и не пришёл. Чаще всего хост — не
 	# игра, а другой процесс/старая версия, либо снапшот потерялся. Молча
 	# оставлять игрока в пустом мире нельзя.
@@ -1074,9 +1099,26 @@ func _on_connection_failed():
 		live.clear_joined_session()
 	if NetworkManager.intentional_stop:
 		return
+	if _try_join_fallback():
+		return
 	if hud:
 		hud.show_notice("❌ Connection failed")
 		hud.set_net_status("Offline")
+
+func _try_join_fallback() -> bool:
+	if _join_fallback_tried or _join_fallback_host.is_empty() or _join_fallback_port <= 0:
+		return false
+	_join_fallback_tried = true
+	var host := _join_fallback_host
+	var port := _join_fallback_port
+	_join_fallback_host = ""
+	_join_fallback_port = 0
+	NetworkManager.stop()
+	NetworkManager.intentional_stop = false
+	if hud:
+		hud.show_notice("Switching to the relay…")
+	join_game(host, port)
+	return true
 
 func _on_server_disconnected():
 	_cancel_join_timeout()
@@ -1086,10 +1128,24 @@ func _on_server_disconnected():
 	is_online = false
 	_refresh_presence()
 	var live := get_node_or_null("/root/ClientSession")
-	if live != null and live.has_method("clear_joined_session"):
-		live.clear_joined_session()
+	var old_code := ""
+	var relay_host := ""
+	var relay_port := 0
+	if live != null:
+		old_code = str(live.joined_session_code)
+		relay_host = str(live.relay_host)
+		relay_port = int(live.relay_port)
+		if live.has_method("clear_joined_session"):
+			live.clear_joined_session()
 	# Игрок сам нажал Leave/Disconnect/Quit: это не «хост вышел».
 	if NetworkManager.intentional_stop:
+		return
+	# Через relay можно передать хост: сессия и порт уже известны всем.
+	if not old_code.is_empty() and relay_port > 0 and not relay_host.is_empty():
+		_migration_code = old_code
+		_migration_relay_host = relay_host
+		_migration_relay_port = relay_port
+		_begin_host_migration()
 		return
 	if hud:
 		hud.show_notice("🛑 Host disconnected")
@@ -1102,6 +1158,124 @@ func _on_server_disconnected():
 		_chat_service.say("Server",
 				"Host left. Esc → Host a world to continue with your copy, " +
 				"or Quit game.", "system")
+
+func _migration_candidate_id() -> int:
+	var ids: Array = []
+	for pid in net_players.keys():
+		var n := int(pid)
+		if n > 1 and not ids.has(n):
+			ids.append(n)
+	if my_net_id > 1 and not ids.has(my_net_id):
+		ids.append(my_net_id)
+	if ids.is_empty():
+		return my_net_id
+	ids.sort()
+	return int(ids[0])
+
+func _begin_host_migration() -> void:
+	if _migration_running:
+		return
+	_migration_running = true
+	var candidate := _migration_candidate_id()
+	if hud:
+		hud.show_notice("Host left. Choosing a new host…")
+		hud.set_net_status("Reconnecting…")
+	if candidate == my_net_id:
+		if _chat_service != null:
+			_chat_service.say("Server", "Host left. Taking over this session…", "system")
+		await get_tree().create_timer(2.0).timeout
+		if not is_online and _migration_running:
+			_takeover_host()
+		return
+	# Не избранный: пробуем подключиться к тому же relay, пока новый хост
+	# не поднимет ENet-сервер. 8 попыток по ~4 секунды.
+	for i in 8:
+		if not _migration_running or is_online:
+			return
+		if live_join_migration():
+			await get_tree().create_timer(6.0).timeout
+			if is_online:
+				_migration_running = false
+				if _chat_service != null:
+					_chat_service.say("Server", "Reconnected to the new host.", "system")
+				return
+		await get_tree().create_timer(2.0).timeout
+	_migration_running = false
+	if hud:
+		hud.show_notice("Could not find the new host. Host a world from the menu.")
+		hud.set_net_status("Offline")
+
+func live_join_migration() -> bool:
+	if _migration_relay_host.is_empty() or _migration_relay_port <= 0:
+		return false
+	NetworkManager.stop()
+	NetworkManager.intentional_stop = false
+	var err := NetworkManager.join(_migration_relay_host, _migration_relay_port)
+	if err != OK:
+		return false
+	_start_join_timeout(6.0)
+	var live := get_node_or_null("/root/ClientSession")
+	if live != null:
+		live.joined_session_code = _migration_code
+		live.mode = "join"
+	return true
+
+func _takeover_host() -> void:
+	var live := get_node_or_null("/root/ClientSession")
+	if live == null:
+		_fail_host_migration("Client session is not available.")
+		return
+	var preferred := int(live.port)
+	if preferred <= 0:
+		preferred = 4242
+	var port := preferred
+	var err := NetworkManager.host(port)
+	if err != OK:
+		# Порт мог быть занят старым клиентом/другим приложением.
+		for p in range(4242, 4260):
+			err = NetworkManager.host(p)
+			if err == OK:
+				port = p
+				break
+	if err != OK:
+		_fail_host_migration("Could not start a new host on this device.")
+		return
+	is_online = true
+	my_net_id = NetworkManager.my_id
+	NetworkManager.nick = str(live.net_nick()) if live.has_method("net_nick") else NetworkManager.nick
+	_register_local_net_player()
+	if hud:
+		hud.set_net_status("Online (new host)")
+	if not live.takeover_ready.is_connected(_on_takeover_ready):
+		live.takeover_ready.connect(_on_takeover_ready, CONNECT_ONE_SHOT)
+	if not live.takeover_failed.is_connected(_on_takeover_failed):
+		live.takeover_failed.connect(_on_takeover_failed, CONNECT_ONE_SHOT)
+	live.takeover_session(_migration_code, port)
+
+func _on_takeover_ready(code: String) -> void:
+	_migration_running = false
+	var live := get_node_or_null("/root/ClientSession")
+	if live != null:
+		live.mode = "host"
+		live.save_config()
+	if hud:
+		hud.show_notice("You are the host now.")
+		hud.set_net_status("Online (host, session " + code + ")")
+	if _chat_service != null:
+		_chat_service.say("Server", "You are the host now. Waiting for players…", "system")
+
+func _on_takeover_failed(message: String) -> void:
+	_fail_host_migration(message)
+
+func _fail_host_migration(message: String) -> void:
+	_migration_running = false
+	NetworkManager.stop()
+	is_online = false
+	if hud:
+		hud.show_notice("Could not take over the session: " + message)
+		hud.set_net_status("Offline")
+	if _chat_service != null:
+		_chat_service.say("Server", "Host migration failed: " + message, "system")
 
 # ---------------------------------------------------------------- сеть: сообщения
 
