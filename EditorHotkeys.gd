@@ -233,6 +233,15 @@ func _do_duplicate(selected: String) -> void:
 	if sid != "":
 		_call("_on_script_duplicate", sid)
 		return
+	# Смешанный выбор (модели + обычные блоки): дублируем и то, и другое.
+	# Проверяем ДО selected_entity_ids(), иначе модели забирали всё себе.
+	if ops.has_method("selected_mixed_targets") and ops.has_method("duplicate_mixed"):
+		var mixed: Dictionary = ops.selected_mixed_targets()
+		var mixed_entities: Array = mixed.get("entities", [])
+		var mixed_blocks: Array = mixed.get("blocks", [])
+		if not mixed_entities.is_empty() and not mixed_blocks.is_empty():
+			ops.duplicate_mixed(mixed_entities, mixed_blocks)
+			return
 	# Несколько выделенных моделей из вьюпорта: каждая копия — отдельная
 	# модель верхнего уровня, а не новые блоки внутри старых.
 	var entity_ids: Array = ops.selected_entity_ids()

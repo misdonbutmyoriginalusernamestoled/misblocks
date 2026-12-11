@@ -210,6 +210,136 @@ func duplicate_models(entity_ids: Array) -> void:
 	elif ui != null and ui.has_method("_on_entity_selected"):
 		ui._on_entity_selected.call_deferred(new_ids[0])
 
+# Смешанный выбор «модели + обычные блоки». Возвращает оба списка, только
+# если выбраны ОБА типа: иначе пустые массивы, и вызывающий код работает
+# по-старому (модели/блоки отдельно). Раньше Ctrl+D видел модели первыми и
+# возвращался, поэтому блоки в общем выделении не дублировались.
+func selected_mixed_targets() -> Dictionary:
+	var empty := {"entities": [], "blocks": []}
+	if ui == null:
+		return empty
+	var entities: Array = []
+	var blocks: Array = []
+	var ex = ui.get("my_explorer")
+	if ex != null and is_instance_valid(ex) and ex.has_method("selected_delete_targets"):
+		var targets: Array = ex.selected_delete_targets()
+		if not targets.is_empty():
+			for t in targets:
+				var d: Dictionary = t
+				var ttype := str(d.get("type", ""))
+				var tid := str(d.get("id", ""))
+				if tid == "":
+					continue
+				if ttype == "entity":
+					if not entities.has(tid):
+						entities.append(tid)
+				elif ttype == "block":
+					if not blocks.has(tid):
+						blocks.append(tid)
+			if entities.is_empty() or blocks.is_empty():
+				return empty
+			blocks = _drop_selected_entity_members(entities, blocks)
+			if blocks.is_empty():
+				return empty
+			return {"entities": entities, "blocks": blocks}
+
+	# Выбор во вьюпорте: Connector хранит только блоки. Модель считаем
+	# выбранной, только если выбраны ВСЕ её блоки; остальные — обычные.
+	var conn := _connector()
+	var gm := _game_main()
+	if conn == null or gm == null or not conn.has_method("get_multi_selection"):
+		return empty
+	var ids: Array = conn.get_multi_selection()
+	if ids.size() < 2:
+		return empty
+	var selected_set: Dictionary = {}
+	for raw in ids:
+		selected_set[str(raw)] = true
+	var consumed: Dictionary = {}
+	for raw in ids:
+		var bid := str(raw)
+		if consumed.has(bid):
+			continue
+		var root := ""
+		if gm.has_method("get_root_entity_id"):
+			root = str(gm.get_root_entity_id(bid))
+		if root != "" and not entities.has(root) and gm.has_method("get_entity_member_ids"):
+			var members: Array = gm.get_entity_member_ids(root)
+			var whole := not members.is_empty()
+			for m in members:
+				if not selected_set.has(str(m)):
+					whole = false
+					break
+			if whole:
+				entities.append(root)
+				for m in members:
+					consumed[str(m)] = true
+				continue
+		blocks.append(bid)
+	if entities.is_empty() or blocks.is_empty():
+		return empty
+	return {"entities": entities, "blocks": blocks}
+
+# Блоки, которые уже входят в выбранные модели, отдельно не дублируем:
+# иначе копия размножилась бы дважды.
+func _drop_selected_entity_members(entities: Array, blocks: Array) -> Array:
+	var gm := _game_main()
+	if gm == null or not gm.has_method("get_root_entity_id"):
+		return blocks
+	var out: Array = []
+	for raw in blocks:
+		var bid := str(raw)
+		var root := str(gm.get_root_entity_id(bid))
+		if root != "" and entities.has(root):
+			continue
+		out.append(bid)
+	return out
+
+# Копирует и модели, и блоки за один заход, затем выделяет всё созданное.
+func duplicate_mixed(entities: Array, blocks: Array) -> void:
+	var gm := _game_main()
+	var conn := _connector()
+	if gm == null or conn == null:
+		return
+	if gm.has_method("begin_bulk_sync"):
+		gm.begin_bulk_sync()
+	var new_entity_ids: Array = []
+	for raw in entities:
+		if not gm.has_method("duplicate_entity"):
+			continue
+		var nid := str(gm.duplicate_entity(str(raw), true))
+		if nid != "":
+			new_entity_ids.append(nid)
+	var new_block_ids: Array = []
+	for raw in blocks:
+		if not conn.has_method("duplicate_block"):
+			continue
+		var nb = conn.duplicate_block(str(raw), true, Vector3(1, 0, 1), false, false)
+		if nb != null and nb.has_meta("id"):
+			new_block_ids.append(str(nb.get_meta("id")))
+	if gm.has_method("end_bulk_sync"):
+		gm.end_bulk_sync()
+	_refresh()
+	var selection: Array = []
+	for nid in new_entity_ids:
+		if gm.has_method("get_entity_member_ids"):
+			for mid in gm.get_entity_member_ids(nid):
+				var bid := str(mid)
+				if not selection.has(bid):
+					selection.append(bid)
+	for bid in new_block_ids:
+		if not selection.has(bid):
+			selection.append(bid)
+	if selection.is_empty():
+		return
+	if conn.has_method("set_multi_selection"):
+		conn.set_multi_selection(selection)
+	if conn.has_method("refresh_tool_handles"):
+		conn.refresh_tool_handles()
+	var panel = _properties()
+	if panel and panel.has_method("_set_multi_mode"):
+		panel._set_multi_mode(selection)
+
 # Все id выделения: одиночный блок или весь мультивыбор.
 # Модели сюда попадать не должны — их обрабатывают *_model функции.
 func selection_ids(primary_id: String) -> Array:
