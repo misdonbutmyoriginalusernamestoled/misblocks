@@ -280,6 +280,17 @@ func _physics_process(_delta: float) -> void:
 			follow_align = true
 	var force := float(entity.get("Force", 50.0))
 	var speed := maxf(0.0, float(entity.get("Speed", 10.0)))
+	var keep_upright := bool(entity.get("KeepUpright", false)) \
+			or bool(entity.get("FollowRails", false)) \
+			or bool(entity.get("AlignToDirection", false))
+	if not keep_upright and _gm != null and _gm.has_method("get_entity"):
+		var parent_ent = _gm.get_entity(str(entity.get("ParentId", "")))
+		if parent_ent is Dictionary:
+			var parent_name := str((parent_ent as Dictionary).get("Name", "")).to_lower()
+			if parent_name.contains("train") or parent_name.contains("engine") \
+					or parent_name.contains("wagon") or parent_name.contains("carriage") \
+					or parent_name.contains("locomotive") or parent_name.contains("поезд"):
+				keep_upright = true
 	# Сварная сборка имеет ОДНО тело на много блоков: силу нельзя прикладывать
 	# по разу на каждый визуальный блок, иначе сборка разгоняется в N раз.
 	var seen_bodies := {}
@@ -302,16 +313,23 @@ func _physics_process(_delta: float) -> void:
 			# на силу. Тогда поезд «застревает» на первом же стыке.
 			(body as RigidBody3D).can_sleep = false
 			(body as RigidBody3D).sleeping = false
+			var body3d := body as RigidBody3D
+			# Поезд не должен кувыркаться от микровыступов на рельсах:
+			# блокируем крен и тангаж, оставляя свободным поворот по Y.
+			if keep_upright:
+				body3d.axis_lock_angular_x = true
+				body3d.axis_lock_angular_z = true
+				body3d.angular_damp = maxf(body3d.angular_damp, 8.0)
+				body3d.angular_velocity = Vector3(0.0, body3d.angular_velocity.y, 0.0)
 			# Метка «этим телом управляет PhysicsMove». Игрок не толкает
 			# такой транспорт (см. Player._push_rigid_bodies), иначе состав
 			# можно сдвинуть/опрокинуть персонажем.
-			(body as RigidBody3D).set_meta("physics_move", true)
+			body3d.set_meta("physics_move", true)
 			# AntiGravity: движимое тело не падает на рельсы/пол. Иначе
 			# поезд ложится днищем на рельсы, трение и толчки от рельсов
 			# закручивают длинную сварку — состав «складывается» и едет
 			# на боку. С выключенной гравитацией тяга остаётся строго
 			# вдоль LookVector, без паразитного крутящего момента.
-			var body3d := body as RigidBody3D
 			body3d.gravity_scale = 0.0 if bool(entity.get("AntiGravity", false)) else 1.0
 			# IgnoreWorld: тело не сталкивается с миром (рельсы, декорации),
 			# но остаётся твёрдым для игроков (слой 1, маска 0). Длинный
