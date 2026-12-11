@@ -4525,3 +4525,200 @@ func _find_project_manager():
 			return node
 		stack.append_array(node.get_children())
 	return null
+
+# ==================== ACCESSORY MANNEQUIN ====================
+#
+# The mannequin shows the player model (Player.mbproj) with a face so a
+# custom accessory can be fitted in the editor. Its blocks are NOT added to
+# blocks/block_metadata: they are never saved, exported or shown in the
+# SceneExplorer. They only exist in the 3D view.
+
+const MANNEQUIN_FACE_TEXTURE := "res://textures/happy_smiley.png"
+const MANNEQUIN_FOOT_Y := 1.0
+
+var mannequin_root: Node3D = null
+var _mannequin_parts: Dictionary = {}
+
+func is_mannequin_visible() -> bool:
+	return mannequin_root != null and is_instance_valid(mannequin_root) and mannequin_root.visible
+
+func toggle_mannequin() -> bool:
+	set_mannequin_visible(not is_mannequin_visible())
+	return is_mannequin_visible()
+
+func set_mannequin_visible(on: bool) -> void:
+	if on:
+		_create_mannequin()
+	else:
+		_clear_mannequin()
+
+func _clear_mannequin() -> void:
+	if mannequin_root != null and is_instance_valid(mannequin_root):
+		mannequin_root.queue_free()
+	mannequin_root = null
+	_mannequin_parts.clear()
+
+func _create_mannequin() -> void:
+	_clear_mannequin()
+	if parent == null or not is_instance_valid(parent):
+		return
+	var path := "res://Player.mbproj"
+	if not FileAccess.file_exists(path):
+		push_warning("Mannequin: Player.mbproj not found")
+		return
+	var parsed = JSON.parse_string(FileAccess.get_file_as_string(path))
+	if typeof(parsed) != TYPE_DICTIONARY or typeof(parsed.get("blocks", null)) != TYPE_ARRAY:
+		push_warning("Mannequin: Player.mbproj has no blocks")
+		return
+	var root := Node3D.new()
+	root.name = "Mannequin"
+	var place := Vector3.ZERO
+	if camera != null and is_instance_valid(camera):
+		place = camera.global_position - camera.global_transform.basis.z * 6.0
+		place.y = 0.0
+	root.position = place
+	parent.add_child(root)
+	mannequin_root = root
+	var head_size := Vector3(0.25, 0.25, 0.15)
+	for raw in parsed.get("blocks", []):
+		if typeof(raw) != TYPE_DICTIONARY:
+			continue
+		var b: Dictionary = raw
+		var data := {
+			"X": float(b.get("X", 0.0)),
+			"Y": float(b.get("Y", 0.0)) - MANNEQUIN_FOOT_Y,
+			"Z": float(b.get("Z", 0.0)),
+			"SizeX": float(b.get("SizeX", 1.0)),
+			"SizeY": float(b.get("SizeY", 1.0)),
+			"SizeZ": float(b.get("SizeZ", 1.0)),
+			"RotX": float(b.get("RotX", 0.0)),
+			"RotY": float(b.get("RotY", 0.0)),
+			"RotZ": float(b.get("RotZ", 0.0)),
+			"Type": str(b.get("Type", "Cube")),
+			"Color": str(b.get("Color", "#FFFFFF")),
+			"Material": str(b.get("Material", "Plastic")),
+			"Transparency": float(b.get("Transparency", 0.0)),
+			"Name": str(b.get("Name", "Part")),
+			"CanCollide": false,
+			"Anchored": true,
+		}
+		var block = WorldBuilder.build_block(root, data)
+		if block == null:
+			continue
+		block.set_meta("mannequin", true)
+		var part_name := str(b.get("Name", ""))
+		_mannequin_parts[part_name] = block.position
+		if part_name == "Head":
+			head_size = Vector3(data["SizeX"], data["SizeY"], data["SizeZ"])
+	_add_mannequin_face(head_size)
+	print("Mannequin visible at ", place)
+
+func _add_mannequin_face(head_size: Vector3) -> void:
+	var head_local = _mannequin_parts.get("Head", null)
+	if head_local == null or mannequin_root == null:
+		return
+	var img: Image = null
+	var abs_path := ProjectSettings.globalize_path(MANNEQUIN_FACE_TEXTURE)
+	if FileAccess.file_exists(abs_path):
+		img = Image.load_from_file(abs_path)
+	if img == null:
+		return
+	img = img.duplicate() as Image
+	img.convert(Image.FORMAT_RGBA8)
+	var tex := ImageTexture.create_from_image(img)
+	var quad := QuadMesh.new()
+	quad.size = Vector2(0.26, 0.26)
+	var face := MeshInstance3D.new()
+	face.name = "MannequinFace"
+	face.mesh = quad
+	face.position = (head_local as Vector3) + Vector3(0, 0, head_size.z * 0.5 + 0.002)
+	var mat := StandardMaterial3D.new()
+	mat.albedo_texture = tex
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.cull_mode = BaseMaterial3D.CULL_BACK
+	mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR
+	face.material_override = mat
+	mannequin_root.add_child(face)
+
+# Attachment centre: head for hats/glasses/masks, torso for back items.
+func accessory_anchor(category: String) -> Vector3:
+	var base := mannequin_root.position if is_mannequin_visible() else Vector3.ZERO
+	var head_default := Vector3(0.475, 2.075 - MANNEQUIN_FOOT_Y, -0.325)
+	var torso_default := Vector3(0.475, 1.7 - MANNEQUIN_FOOT_Y, -0.325)
+	if category == "back":
+		return base + (_mannequin_parts.get("Torso", torso_default) as Vector3)
+	return base + (_mannequin_parts.get("Head", head_default) as Vector3)
+
+# Finds the entity that owns a block id (used when publishing an accessory).
+func find_entity_for_block(block_id: String) -> String:
+	var bid := block_id
+	var guard := 0
+	while bid != "" and guard < 64:
+		guard += 1
+		if not get_entity(bid).is_empty():
+			return bid
+		var b = get_block_by_id(bid)
+		if b == null or not is_instance_valid(b):
+			return ""
+		bid = str(b.get_meta("parent_id", ""))
+	return ""
+
+# Serialises the selected model with head/torso-relative coordinates, matching
+# the built-in accessories (.mbproj files shipped with the game).
+func build_accessory_mbmodel(entity_id: String, category: String) -> Dictionary:
+	var src := get_entity(entity_id)
+	if src.is_empty():
+		return {}
+	var serialized := _serialize_entity(src)
+	var anchor := accessory_anchor(category)
+	var out_blocks: Array = []
+	_collect_accessory_blocks(serialized, anchor, out_blocks)
+	if out_blocks.is_empty():
+		return {}
+	return {
+		"format": "mbmodel",
+		"version": 1,
+		"entity": {
+			"Id": "accessory",
+			"Type": "Model",
+			"Name": str(src.get("Name", "Accessory")),
+			"ParentId": "",
+			"blocks": out_blocks,
+			"nested": [],
+			"scripts": [],
+		},
+	}
+
+func _collect_accessory_blocks(data: Dictionary, anchor: Vector3, out: Array) -> void:
+	for raw in data.get("blocks", []):
+		if typeof(raw) != TYPE_DICTIONARY:
+			continue
+		var b: Dictionary = raw
+		var meta = b.get("_meta", null)
+		if typeof(meta) == TYPE_DICTIONARY and bool((meta as Dictionary).get("reference", false)):
+			continue
+		if bool(b.get("Reference", b.get("reference", false))):
+			continue
+		var size := Vector3(
+			float(b.get("size_x", 1.0)), float(b.get("size_y", 1.0)), float(b.get("size_z", 1.0)))
+		if size.x <= 0.0001 or size.y <= 0.0001 or size.z <= 0.0001:
+			continue
+		out.append({
+			"x": float(b.get("x", 0.0)) - anchor.x,
+			"y": float(b.get("y", 0.0)) - anchor.y,
+			"z": float(b.get("z", 0.0)) - anchor.z,
+			"size_x": size.x,
+			"size_y": size.y,
+			"size_z": size.z,
+			"rot_x": float(b.get("rot_x", 0.0)),
+			"rot_y": float(b.get("rot_y", 0.0)),
+			"rot_z": float(b.get("rot_z", 0.0)),
+			"color": str(b.get("color", "#FFFFFF")),
+			"transparency": float(b.get("transparency", 0.0)),
+			"material": str(b.get("material", "Plastic")),
+			"type": str(b.get("type", "Cube")),
+		})
+	for nested in data.get("nested", []):
+		if typeof(nested) == TYPE_DICTIONARY:
+			_collect_accessory_blocks(nested, anchor, out)

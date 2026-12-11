@@ -348,11 +348,15 @@ func apply_accessories(accessories: Dictionary) -> void:
 			continue
 		var files: Dictionary = ACCESSORY_FILES.get(category, {})
 		var file_name := str(files.get(value, ""))
-		if file_name.is_empty():
-			continue
-		var blocks := _load_accessory_blocks(file_name)
+		var blocks: Array
+		if value.begins_with("u_"):
+			blocks = _load_custom_accessory_blocks(value)
+		else:
+			if file_name.is_empty():
+				continue
+			blocks = _load_accessory_blocks(file_name)
 		if blocks.is_empty():
-			push_warning("AvatarRig: accessory model not found or empty: " + file_name)
+			push_warning("AvatarRig: accessory model not found or empty: " + (value if value.begins_with("u_") else file_name))
 			continue
 		var anchor: MeshInstance3D = parts.get(PART_HEAD if category != "back" else PART_TORSO)
 		if anchor == null or not is_instance_valid(anchor):
@@ -476,6 +480,13 @@ func set_face(name_no_ext: String) -> bool:
 func _load_face_texture(name_no_ext: String) -> Texture2D:
 	if _face_cache.has(name_no_ext):
 		return _face_cache[name_no_ext] as Texture2D
+	# Player-made faces are downloaded by ClientSession and used as-is: the
+	# white-to-alpha conversion below is only for the black-on-white built-ins.
+	if name_no_ext.begins_with("u_"):
+		var custom_face := _load_custom_texture(name_no_ext)
+		if custom_face != null:
+			_face_cache[name_no_ext] = custom_face
+		return custom_face
 	# Путь к РЕАЛЬНОМУ файлу на диске (res:// -> filesystem)
 	var res_path := FACE_DIR + name_no_ext + FACE_EXT
 	var abs_path := ProjectSettings.globalize_path(res_path)
@@ -588,6 +599,11 @@ func _apply_shirt_design(item_id: String) -> void:
 func _load_shirt_texture(item_id: String) -> Texture2D:
 	if _shirt_cache.has(item_id):
 		return _shirt_cache[item_id] as Texture2D
+	if item_id.begins_with("u_"):
+		var custom_shirt := _load_custom_texture(item_id)
+		if custom_shirt != null:
+			_shirt_cache[item_id] = custom_shirt
+		return custom_shirt
 	var res_path := SHIRT_DIR + item_id + SHIRT_EXT
 	var abs_path := ProjectSettings.globalize_path(res_path)
 	var img: Image = null
@@ -605,6 +621,80 @@ func _load_shirt_texture(item_id: String) -> Texture2D:
 	_shirt_cache[item_id] = tex
 	return tex
 
+
+func _session_node():
+	if not is_inside_tree():
+		return null
+	return get_node_or_null("/root/ClientSession")
+
+func _load_custom_texture(id: String) -> Texture2D:
+	var session = _session_node()
+	if session == null or not session.has_method("ensure_custom_asset"):
+		return null
+	var path := str(session.ensure_custom_asset(id))
+	if path.is_empty():
+		return null
+	var img: Image = Image.load_from_file(ProjectSettings.globalize_path(path))
+	if img == null:
+		return null
+	img = img.duplicate() as Image
+	img.convert(Image.FORMAT_RGBA8)
+	return ImageTexture.create_from_image(img)
+
+# Собирает все блоки модели .mbmodel (включая вложенные) в формат, который
+# использует apply_accessories. Координаты уже заданы относительно головы или
+# торса — так их сохраняет редактор при публикации аксессуара.
+func _load_custom_accessory_blocks(id: String) -> Array:
+	if _accessory_cache.has(id):
+		return _accessory_cache[id]
+	var session = _session_node()
+	if session == null or not session.has_method("ensure_custom_asset"):
+		_accessory_cache[id] = []
+		return []
+	var path := str(session.ensure_custom_asset(id))
+	if path.is_empty() or not FileAccess.file_exists(path):
+		_accessory_cache[id] = []
+		return []
+	var text := FileAccess.get_file_as_string(path)
+	var parsed = JSON.parse_string(text)
+	if typeof(parsed) != TYPE_DICTIONARY:
+		_accessory_cache[id] = []
+		return []
+	var entity = parsed.get("entity", parsed)
+	if typeof(entity) != TYPE_DICTIONARY:
+		_accessory_cache[id] = []
+		return []
+	var out: Array = []
+	_collect_custom_accessory_blocks(entity, out)
+	_accessory_cache[id] = out
+	return out
+
+func _collect_custom_accessory_blocks(entity: Dictionary, out: Array) -> void:
+	for raw in entity.get("blocks", []):
+		if typeof(raw) != TYPE_DICTIONARY:
+			continue
+		var b: Dictionary = raw
+		if bool(b.get("Reference", b.get("reference", false))):
+			continue
+		var meta = b.get("_meta", null)
+		if typeof(meta) == TYPE_DICTIONARY and bool((meta as Dictionary).get("reference", false)):
+			continue
+		out.append({
+			"SizeX": float(b.get("size_x", b.get("SizeX", 0.1))),
+			"SizeY": float(b.get("size_y", b.get("SizeY", 0.1))),
+			"SizeZ": float(b.get("size_z", b.get("SizeZ", 0.1))),
+			"X": float(b.get("x", b.get("X", 0.0))),
+			"Y": float(b.get("y", b.get("Y", 0.0))),
+			"Z": float(b.get("z", b.get("Z", 0.0))),
+			"RotX": float(b.get("rot_x", b.get("RotX", 0.0))),
+			"RotY": float(b.get("rot_y", b.get("RotY", 0.0))),
+			"RotZ": float(b.get("rot_z", b.get("RotZ", 0.0))),
+			"Color": str(b.get("color", b.get("Color", "#FFFFFF"))),
+			"Transparency": float(b.get("transparency", b.get("Transparency", 0.0))),
+		})
+	for nested in entity.get("nested", []):
+		if typeof(nested) == TYPE_DICTIONARY:
+			_collect_custom_accessory_blocks(nested, out)
 
 # Доступные лица — по файлам textures/*_smiley.png (читаем диск напрямую).
 func available_faces() -> Array:

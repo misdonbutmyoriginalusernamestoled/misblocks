@@ -12,6 +12,8 @@ signal forward_failed()
 # Игровая сцена слушает сигнал: она успевает заспавнить персонажа раньше,
 # чем придёт ответ handshake, поэтому одного чтения в _ready недостаточно.
 signal appearance_changed()
+# A downloaded player-made face/shirt/accessory is now on disk.
+signal custom_asset_ready(id: String)
 
 # ==================== ClientSession.gd ====================
 # Сессия игрового клиента (autoload "ClientSession").
@@ -38,7 +40,7 @@ const DEFAULT_PORT := 4242
 
 # Метка сборки клиента. Печатается в консоль и видна в меню: по ней сразу
 # понятно, свежая ли версия запущена, — иначе легко тестировать старый exe.
-const CLIENT_BUILD := "0.7 client-b156"
+const CLIENT_BUILD := "0.7 client-b157"
 const LOG_MAX_BYTES := 262144
 
 # Режим приложения: true — запущен игровой клиент, false — редактор.
@@ -56,6 +58,12 @@ var face := "happy_smiley"
 var worn_shirt := ""
 var accessories: Dictionary = {}
 var muted := false
+
+# Approved player-made cosmetics: id (u_...) -> {kind, category, url, name}.
+# The public catalogue is small; files are downloaded on demand and cached in
+# user://custom_cosmetics so the game itself never depends on the network.
+var custom_catalog: Dictionary = {}
+var _custom_downloads: Dictionary = {}
 
 # ---- следующий запуск мира ----
 # "offline" — свой мир без сети, "host" — свой мир + сервер для других,
@@ -135,6 +143,8 @@ func _ready() -> void:
 	_ipc_disabled = OS.get_environment("MISBLOCKS_NO_IPC") == "1" or "--no-ipc" in args
 	load_config()
 	_apply_cmdline(args)
+	if not token.is_empty():
+		call_deferred("load_custom_cosmetics")
 
 	# Web build: the Play! link from the site arrives as a normal query string.
 	# Reuse the same parser as the desktop protocol so only play/join links with
@@ -566,6 +576,125 @@ func appearance() -> Dictionary:
 		"accessories": accessories.duplicate(true),
 	}
 
+# ------------------------------------------------- custom cosmetics ---
+
+func load_custom_cosmetics() -> void:
+	var base := site_url.strip_edges().trim_suffix("/")
+	if base.is_empty() or not (base.begins_with("http://") or base.begins_with("https://")):
+		return
+	var http := HTTPRequest.new()
+	http.timeout = 15.0
+	add_child(http)
+	http.request_completed.connect(_on_custom_catalog.bind(http))
+	var err := http.request(base + "/api/cosmetics", PackedStringArray(["Accept: application/json"]))
+	if err != OK:
+		http.queue_free()
+
+func _on_custom_catalog(result: int, response_code: int,
+		_headers: PackedStringArray, body: PackedByteArray, http: HTTPRequest) -> void:
+	if is_instance_valid(http):
+		http.queue_free()
+	if result != HTTPRequest.RESULT_SUCCESS or response_code != 200:
+		return
+	var parsed = JSON.parse_string(body.get_string_from_utf8())
+	if typeof(parsed) != TYPE_DICTIONARY:
+		return
+	var items = parsed.get("cosmetics", [])
+	if typeof(items) != TYPE_ARRAY:
+		return
+	var map := {}
+	for item in items:
+		if typeof(item) == TYPE_DICTIONARY and str(item.get("id", "")) != "":
+			map[str(item.get("id", ""))] = item
+	custom_catalog = map
+	if map.is_empty():
+		return
+	# Make the first frame correct: request the assets the local player wears
+	# before rebuilding the avatar.
+	for id in _appearance_custom_ids():
+		request_custom_asset(str(id))
+	appearance_changed.emit()
+
+func _appearance_custom_ids() -> Array:
+	var ids: Array = []
+	var face_value := str(face)
+	if face_value.begins_with("u_") and not ids.has(face_value):
+		ids.append(face_value)
+	var shirt_value := str(worn_shirt)
+	if shirt_value.begins_with("u_") and not ids.has(shirt_value):
+		ids.append(shirt_value)
+	for category in accessories:
+		var value := str(accessories[category])
+		if value.begins_with("u_") and not ids.has(value):
+			ids.append(value)
+	return ids
+
+func custom_cosmetic(id: String) -> Dictionary:
+	var value = custom_catalog.get(id, null)
+	return (value as Dictionary) if typeof(value) == TYPE_DICTIONARY else {}
+
+func _custom_asset_path(id: String, url: String) -> String:
+	var ext := url.get_extension().to_lower()
+	if ext.is_empty() or ext.length() > 8:
+		ext = "png"
+	return "user://custom_cosmetics/" + id + "." + ext
+
+# Returns a cached file path, starting a background download when missing.
+func ensure_custom_asset(id: String) -> String:
+	if id.is_empty():
+		return ""
+	var info := custom_cosmetic(id)
+	if info.is_empty():
+		return ""
+	var path := _custom_asset_path(id, str(info.get("url", "")))
+	if FileAccess.file_exists(path):
+		return path
+	request_custom_asset(id)
+	return ""
+
+func request_custom_asset(id: String) -> void:
+	if id.is_empty() or _custom_downloads.has(id):
+		return
+	var info := custom_cosmetic(id)
+	if info.is_empty():
+		return
+	var url := str(info.get("url", ""))
+	if url.is_empty():
+		return
+	var base := site_url.strip_edges().trim_suffix("/")
+	if base.is_empty():
+		return
+	var path := _custom_asset_path(id, url)
+	_custom_downloads[id] = true
+	var http := HTTPRequest.new()
+	http.timeout = 45.0
+	add_child(http)
+	http.request_completed.connect(_on_custom_asset_download.bind(id, path, http))
+	var err := http.request(base + url, PackedStringArray())
+	if err != OK:
+		_custom_downloads.erase(id)
+		http.queue_free()
+
+func _on_custom_asset_download(result: int, response_code: int,
+		_headers: PackedStringArray, body: PackedByteArray,
+		id: String, path: String, http: HTTPRequest) -> void:
+	if is_instance_valid(http):
+		http.queue_free()
+	_custom_downloads.erase(id)
+	if result != HTTPRequest.RESULT_SUCCESS or response_code != 200 or body.is_empty():
+		return
+	var dir := path.get_base_dir()
+	if not dir.is_empty():
+		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return
+	f.store_buffer(body)
+	f.close()
+	custom_asset_ready.emit(id)
+	# Refresh the local avatar and any remote player wearing this item.
+	appearance_changed.emit()
+
 # ---------------------------------------------------------------- аккаунт
 
 func is_signed_in() -> bool:
@@ -599,6 +728,8 @@ func apply_profile(user: Dictionary) -> void:
 		accessories = (user.get("accessories") as Dictionary).duplicate(true)
 	muted = bool(user.get("chatMuted", muted))
 	save_config()
+	if custom_catalog.is_empty():
+		load_custom_cosmetics()
 	appearance_changed.emit()
 
 func sign_out() -> void:

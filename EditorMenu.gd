@@ -193,6 +193,17 @@ func create_menus() -> void:
 	style_popup_menu(test_popup)
 	add_menu_item(test_popup, "play", "Play Game", 0, KEY_F5)
 	test_popup.add_item("Output", 1)
+
+	# Cosmetics: accessory mannequin and publishing to the site catalogue.
+	var cosmetics_btn = make_menu_button("Cosmetics")
+	cosmetics_btn.name = "CosmeticsButton"
+	cosmetics_btn.tooltip_text = "Mannequin and custom accessory publishing"
+	var cosmetics_popup = cosmetics_btn.get_popup()
+	style_popup_menu(cosmetics_popup)
+	cosmetics_popup.add_check_item("Mannequin", 0)
+	cosmetics_popup.add_item("Publish Accessory...", 1)
+	cosmetics_popup.about_to_popup.connect(builder._on_cosmetics_menu_about_to_popup.bind(cosmetics_popup))
+	cosmetics_popup.id_pressed.connect(builder._on_cosmetics_menu_pressed)
 	
 	# Режим Select: простое выделение + драг блока мышью. Активен по умолчанию.
 	var select_btn = create_tool_button("Select", "select", true)
@@ -236,6 +247,7 @@ func create_menus() -> void:
 	layout.top_bar_container.add_child(file_btn)
 	layout.top_bar_container.add_child(edit_btn)
 	layout.top_bar_container.add_child(test_btn)
+	layout.top_bar_container.add_child(cosmetics_btn)
 	var account_spacer := Control.new()
 	account_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	layout.top_bar_container.add_child(account_spacer)

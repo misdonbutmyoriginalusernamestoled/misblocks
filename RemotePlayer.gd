@@ -37,6 +37,7 @@ var _last_y := 0.0
 # Облик из аккаунта (skin/shirt/face). Пусто — игрок будет залит цветом по
 # peer_id, как раньше, когда обликов ещё не передавали.
 var appearance: Dictionary = {}
+var _last_appearance: Dictionary = {}
 
 # Сохраняем параметры; применяются в _ready (нода ещё не в дереве).
 func setup(peer_id: int, nickname: String, spawn_pos: Vector3, looks: Dictionary = {}):
@@ -90,11 +91,24 @@ func _build_rig():
 	# ставит правильные цвета кожи/рубашки и лицо. Override-материалы
 	# выигрывают у материала меша, поэтому порядок именно такой.
 	apply_appearance(appearance)
+	var session = get_node_or_null("/root/ClientSession")
+	if session != null and session.has_signal("custom_asset_ready") \
+			and not session.custom_asset_ready.is_connected(_on_custom_asset_ready):
+		session.custom_asset_ready.connect(_on_custom_asset_ready)
+
+
+func _on_custom_asset_ready(_id: String) -> void:
+	# A custom cosmetic used by this player just finished downloading.
+	if not _last_appearance.is_empty():
+		apply_appearance(_last_appearance)
 
 
 # Облик удалённого игрока: те же ключи, что у локального Player.
 func apply_appearance(data: Dictionary) -> void:
-	if rig == null or not is_instance_valid(rig) or data.is_empty():
+	if data.is_empty():
+		return
+	_last_appearance = data.duplicate(true)
+	if rig == null or not is_instance_valid(rig):
 		return
 	rig.apply_appearance(
 		str(data.get("skin", "")),

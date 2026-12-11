@@ -120,6 +120,12 @@ var curve_maker: Control = null
 var _toast_panel: PanelContainer = null
 var _toast_label: Label = null
 var _toast_tween: Tween = null
+# Custom accessory publishing (Cosmetics menu).
+var _publish_accessory_dialog: AcceptDialog = null
+var _publish_accessory_name: LineEdit = null
+var _publish_accessory_category: OptionButton = null
+var _publish_accessory_status: Label = null
+var _publish_accessory_btn: Button = null
 # Счётчик кадров в углу вьюпорта (включается в Settings -> General)
 var fps_label: Label = null
 var script_editor
@@ -609,6 +615,162 @@ func play_game():
 	# клиент, а не старую встроенную сцену.
 	_show_toast("MisBlocks Client not found. Install/build MisBlocksClient to play from editor.")
 	push_warning("Play: MisBlocksClient not found, embedded playtest disabled")
+
+
+# ==================== COSMETICS: MANNEQUIN / PUBLISH ====================
+
+func _on_cosmetics_menu_about_to_popup(popup: PopupMenu) -> void:
+	var gm = _get_game_main()
+	var visible: bool = gm != null and gm.has_method("is_mannequin_visible") and bool(gm.is_mannequin_visible())
+	if popup != null:
+		popup.set_item_checked(popup.get_item_index(0), visible)
+
+func _on_cosmetics_menu_pressed(id: int) -> void:
+	match id:
+		0:
+			var gm = _get_game_main()
+			if gm == null or not gm.has_method("toggle_mannequin"):
+				_show_toast("Mannequin is not available in this scene.")
+				return
+			var on := bool(gm.toggle_mannequin())
+			_show_toast("Mannequin on: fit the accessory around the model." if on else "Mannequin hidden.")
+		1:
+			show_publish_accessory_dialog()
+
+func show_publish_accessory_dialog() -> void:
+	if _publish_accessory_dialog == null:
+		_publish_accessory_dialog = AcceptDialog.new()
+		_publish_accessory_dialog.title = "Publish Accessory"
+		_publish_accessory_dialog.ok_button_text = "Submit for moderation"
+		_publish_accessory_dialog.dialog_hide_on_ok = false
+		_publish_accessory_dialog.min_size = Vector2i(420, 0)
+		var box := VBoxContainer.new()
+		box.add_theme_constant_override("separation", 8)
+		var hint := Label.new()
+		hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		hint.custom_minimum_size = Vector2(400, 0)
+		hint.text = "Turn on the mannequin, fit the selected model around its head (or back) and submit. The model is saved relative to the attachment point, so it will sit correctly on every player."
+		box.add_child(hint)
+		var name_row := HBoxContainer.new()
+		var name_label := Label.new()
+		name_label.text = "Name"
+		name_label.custom_minimum_size = Vector2(90, 0)
+		name_row.add_child(name_label)
+		_publish_accessory_name = LineEdit.new()
+		_publish_accessory_name.placeholder_text = "My hat"
+		_publish_accessory_name.max_length = 60
+		_publish_accessory_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		name_row.add_child(_publish_accessory_name)
+		box.add_child(name_row)
+		var cat_row := HBoxContainer.new()
+		var cat_label := Label.new()
+		cat_label.text = "Worn on"
+		cat_label.custom_minimum_size = Vector2(90, 0)
+		cat_row.add_child(cat_label)
+		_publish_accessory_category = OptionButton.new()
+		_publish_accessory_category.add_item("Hat", 0)
+		_publish_accessory_category.add_item("Glasses", 1)
+		_publish_accessory_category.add_item("Mask", 2)
+		_publish_accessory_category.add_item("Back", 3)
+		_publish_accessory_category.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		cat_row.add_child(_publish_accessory_category)
+		box.add_child(cat_row)
+		_publish_accessory_status = Label.new()
+		_publish_accessory_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_publish_accessory_status.custom_minimum_size = Vector2(400, 0)
+		box.add_child(_publish_accessory_status)
+		_publish_accessory_dialog.add_child(box)
+		_publish_accessory_dialog.confirmed.connect(_on_publish_accessory_confirmed)
+		add_child(_publish_accessory_dialog)
+		var api = _studio_api()
+		if api != null:
+			if not api.cosmetic_submitted.is_connected(_on_accessory_submitted):
+				api.cosmetic_submitted.connect(_on_accessory_submitted)
+			if not api.cosmetic_submit_failed.is_connected(_on_accessory_submit_failed):
+				api.cosmetic_submit_failed.connect(_on_accessory_submit_failed)
+	_publish_accessory_name.text = ""
+	_publish_accessory_status.text = ""
+	_publish_accessory_dialog.popup_centered()
+
+func _studio_api():
+	if studio_ui == null or not is_instance_valid(studio_ui):
+		return null
+	return studio_ui.api
+
+func _on_publish_accessory_confirmed() -> void:
+	var gm = _get_game_main()
+	var conn = _ensure_connector()
+	if gm == null or conn == null:
+		_set_publish_status("The editor world is not ready.", true)
+		return
+	if not gm.has_method("is_mannequin_visible") or not bool(gm.is_mannequin_visible()):
+		gm.set_mannequin_visible(true)
+		_set_publish_status("Mannequin enabled. Fit the accessory around the model, then submit again.", true)
+		return
+	var name := _publish_accessory_name.text.strip_edges()
+	if name.length() < 2:
+		_set_publish_status("Give the accessory a name of at least 2 characters.", true)
+		return
+	var sel := str(conn.get_selected_id())
+	if sel.is_empty():
+		_set_publish_status("Select the model you want to publish first.", true)
+		return
+	var entity_id := sel if not gm.get_entity(sel).is_empty() else str(gm.find_entity_for_block(sel))
+	if entity_id.is_empty():
+		_set_publish_status("Select a Model entity (not a single block) to publish.", true)
+		return
+	var categories := ["hat", "glasses", "mask", "back"]
+	var category: String = categories[_publish_accessory_category.selected] if _publish_accessory_category.selected >= 0 and _publish_accessory_category.selected < categories.size() else "hat"
+	var model: Dictionary = gm.build_accessory_mbmodel(entity_id, category)
+	if model.is_empty():
+		_set_publish_status("The selected model has no visible blocks.", true)
+		return
+	var api = _studio_api()
+	if api == null or not api.is_logged_in():
+		_set_publish_status("Sign in to Studio first (Account menu).", true)
+		return
+	var safe_name := ""
+	for i in name.length():
+		var ch := name.unicode_at(i)
+		var keep := (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57)
+		safe_name += String.chr(ch) if keep else "_"
+		if safe_name.length() >= 40:
+			break
+	if safe_name.is_empty():
+		safe_name = "accessory"
+	var dir := "user://cosmetic_upload"
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	var path := dir.path_join(safe_name + "_" + str(Time.get_ticks_msec()) + ".mbmodel")
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		_set_publish_status("Could not write the temporary model file.", true)
+		return
+	f.store_string(JSON.stringify(model, "\t"))
+	f.close()
+	_set_publish_status("Uploading for moderation...", false)
+	if _publish_accessory_dialog != null:
+		_publish_accessory_dialog.get_ok_button().disabled = true
+	api.submit_cosmetic("accessory", name, category, path)
+
+func _set_publish_status(text: String, is_error: bool) -> void:
+	if _publish_accessory_status == null:
+		return
+	_publish_accessory_status.text = text
+	_publish_accessory_status.add_theme_color_override("font_color",
+			Color(0.85, 0.25, 0.2) if is_error else Color(0.35, 0.65, 0.35))
+
+func _on_accessory_submitted(message: String) -> void:
+	if _publish_accessory_dialog != null:
+		_publish_accessory_dialog.get_ok_button().disabled = false
+		_publish_accessory_dialog.hide()
+	_show_toast(message)
+	_set_publish_status("", false)
+
+func _on_accessory_submit_failed(message: String) -> void:
+	if _publish_accessory_dialog != null:
+		_publish_accessory_dialog.get_ok_button().disabled = false
+	_set_publish_status(message, true)
+
 
 
 # Ищем standalone-клиент рядом с редактором/в каталоге установки.

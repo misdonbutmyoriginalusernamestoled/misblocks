@@ -26,6 +26,9 @@ signal game_action_failed(message: String)
 # File -> Save Project: облачное сохранение черновика без публикации.
 signal project_saved(game: Dictionary)
 signal project_save_failed(message: String, stale: bool)
+# Player-made accessory submitted from the editor for moderation.
+signal cosmetic_submitted(message: String)
+signal cosmetic_submit_failed(message: String)
 # Скачивание мира с сайта: нужно, чтобы открыть опубликованный проект
 # в редакторе. Путь — уже сохранённый локальный .mbproj.
 signal game_downloaded(game: Dictionary, path: String)
@@ -144,6 +147,18 @@ func submit_game(game_name: String, description: String, world_path: String,
 	for shot in screenshots:
 		files.append({"field": "screenshots", "path": str(shot)})
 	_multipart_request("submit", "/api/games/submit", fields, files, UPLOAD_TIMEOUT)
+
+# Submits a custom 3D accessory (.mbmodel) for moderation. The server turns it
+# into a public catalogue item once a moderator approves it.
+func submit_cosmetic(kind: String, name: String, category: String, model_path: String) -> void:
+	if not is_logged_in():
+		cosmetic_submit_failed.emit("Sign in to Studio to publish an accessory.")
+		return
+	var fields := {"kind": kind, "name": name}
+	if not category.is_empty():
+		fields["category"] = category
+	var files: Array = [{"field": "file", "path": model_path}]
+	_multipart_request("cosmetic", "/api/cosmetics", fields, files, UPLOAD_TIMEOUT)
 
 # Изменение настроек опубликованной игры: имя, описание и обложка/иконка.
 # Сам мир не заменяется — для этого игру публикуют заново.
@@ -443,6 +458,14 @@ func _on_request_completed(result: int, response_code: int,
 				game_submitted.emit(str(data.get("message", "Game submitted for review!")))
 			else:
 				game_action_failed.emit(str(data.get("message", "Could not publish the game.")))
+		"cosmetic":
+			if response_code == 200 or response_code == 201:
+				cosmetic_submitted.emit(str(data.get("message", "Accessory sent for moderation.")))
+			elif response_code == 401:
+				logout()
+				cosmetic_submit_failed.emit("Session expired. Sign in to Studio again.")
+			else:
+				cosmetic_submit_failed.emit(str(data.get("message", "Could not submit the accessory.")))
 		"edit":
 			if response_code == 200:
 				var game: Dictionary = data.get("game", {}) if data.get("game") is Dictionary else {}
