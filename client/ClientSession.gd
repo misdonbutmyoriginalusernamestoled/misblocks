@@ -8,6 +8,10 @@ signal join_failed(message: String)
 # процессом или тот не ответил). Bootstrap по этому сигналу запускается
 # обычным образом, а не остаётся с пустым окном.
 signal forward_failed()
+# Профиль (цвета, лицо, аксессуары) обновился после входа или ответа сайта.
+# Игровая сцена слушает сигнал: она успевает заспавнить персонажа раньше,
+# чем придёт ответ handshake, поэтому одного чтения в _ready недостаточно.
+signal appearance_changed()
 
 # ==================== ClientSession.gd ====================
 # Сессия игрового клиента (autoload "ClientSession").
@@ -34,7 +38,7 @@ const DEFAULT_PORT := 4242
 
 # Метка сборки клиента. Печатается в консоль и видна в меню: по ней сразу
 # понятно, свежая ли версия запущена, — иначе легко тестировать старый exe.
-const CLIENT_BUILD := "0.7 client-b153"
+const CLIENT_BUILD := "0.7 client-b155"
 const LOG_MAX_BYTES := 262144
 
 # Режим приложения: true — запущен игровой клиент, false — редактор.
@@ -595,6 +599,7 @@ func apply_profile(user: Dictionary) -> void:
 		accessories = (user.get("accessories") as Dictionary).duplicate(true)
 	muted = bool(user.get("chatMuted", muted))
 	save_config()
+	appearance_changed.emit()
 
 func sign_out() -> void:
 	token = ""
@@ -602,8 +607,10 @@ func sign_out() -> void:
 	role = ""
 	face = ""
 	worn_shirt = ""
+	accessories = {}
 	muted = false
 	save_config()
+	appearance_changed.emit()
 
 # Ник для сетевой игры: только имя аккаунта, гостей нет.
 func net_nick() -> String:

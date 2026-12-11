@@ -169,6 +169,14 @@ func _target_scene(client: bool) -> String:
 	var session = get_node_or_null("/root/ClientSession")
 	if session != null:
 		var mode := str(session.mode)
+		# Play! несёт одноразовый код: обменять его на сессию и скачать игру
+		# умеет только загрузочный экран client/Client.tscn. Без этой ветки
+		# сохранённый world_path от прошлого запуска уводил сразу в старый
+		# мир, handshake не выполнялся — облик и аксессуары оставались
+		# такими, какими были записаны в client.cfg в прошлый раз.
+		if not str(session.pending_code).is_empty() \
+				or not str(session.pending_game_id).is_empty():
+			return "res://client/Client.tscn"
 		# join по коду сессии сначала должен сходить на сайт за адресом
 		# хоста — это умеет только загрузочный экран client/Client.tscn.
 		if not str(session.pending_join_code).is_empty():

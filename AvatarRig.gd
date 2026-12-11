@@ -341,6 +341,7 @@ func apply_accessories(accessories: Dictionary) -> void:
 	if root == null:
 		return
 	var acc := accessories if typeof(accessories) == TYPE_DICTIONARY else {}
+	var equipped: Array = []
 	for category in ["hat", "glasses", "mask", "back"]:
 		var value := str(acc.get(category, "none"))
 		if value.is_empty() or value == "none":
@@ -351,10 +352,12 @@ func apply_accessories(accessories: Dictionary) -> void:
 			continue
 		var blocks := _load_accessory_blocks(file_name)
 		if blocks.is_empty():
+			push_warning("AvatarRig: accessory model not found or empty: " + file_name)
 			continue
 		var anchor: MeshInstance3D = parts.get(PART_HEAD if category != "back" else PART_TORSO)
 		if anchor == null or not is_instance_valid(anchor):
 			continue
+		equipped.append(category + "=" + value)
 		var holder := Node3D.new()
 		holder.name = "Accessory_" + category
 		anchor.add_child(holder)
@@ -383,6 +386,10 @@ func apply_accessories(accessories: Dictionary) -> void:
 			mesh.visibility_range_end = 55.0
 			holder.add_child(mesh)
 		accessory_nodes.append(holder)
+	if equipped.is_empty():
+		print("🧍 Accessories: none equipped")
+	else:
+		print("🧍 Accessories: ", ", ".join(equipped))
 
 
 func _load_accessory_blocks(file_name: String) -> Array:

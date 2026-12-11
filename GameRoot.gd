@@ -137,6 +137,10 @@ func _ready():
 			# _setup_client_chat, и с ником по умолчанию в списке игроков
 			# навсегда оставался «Player», даже когда аккаунт вошёл.
 			NetworkManager.nick = str(_session.net_nick())
+			# Handshake приходит уже после спавна: без сигнала персонаж
+			# оставался в цветах из старого client.cfg и без аксессуаров.
+			if not _session.appearance_changed.is_connected(refresh_local_appearance):
+				_session.appearance_changed.connect(refresh_local_appearance)
 	NetworkManager.message_received.connect(_on_net_message)
 	NetworkManager.peer_connected.connect(_on_peer_connected)
 	NetworkManager.peer_disconnected.connect(_on_peer_disconnected)
@@ -681,6 +685,7 @@ func refresh_local_appearance() -> void:
 	if session == null:
 		return
 	_local_appearance = session.appearance()
+	NetworkManager.nick = str(session.net_nick())
 	if player != null and is_instance_valid(player) and player.has_method("apply_appearance"):
 		player.apply_appearance(_local_appearance)
 	if is_online and NetworkManager.is_host:
