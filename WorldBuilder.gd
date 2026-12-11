@@ -22,6 +22,68 @@ const BlockShapes = preload("res://BlockShapes.gd")
 # Данные мира, переданные из редактора при нажатии Play
 static var pending_world_blocks: Array = []
 
+# ==================== КЭШ ЗАПЕЧЁННЫХ СКУЛЬПТУР ====================
+#
+# Запекание CSG-скульптуры — самая дорогая операция загрузки мира: одна
+# скульптура из 48 кусков держит кадр сотни миллисекунд (CSG строит дерево
+# в главном потоке). Результат полностью определяется операциями, режимом
+# цвета и положением скульптуры, поэтому его можно один раз сохранить на
+# диск и переиспользовать при следующих запусках редактора и клиента.
+#
+# Версию поднимать, если меняется логика материалов/геометрии скульптур:
+# старые файлы тогда просто перестают находиться.
+const SCULPT_CACHE_VERSION := 1
+static var _sculpture_mesh_cache: Dictionary = {}
+
+static func sculpture_cache_path(ops: Array, use_single: bool, center: Vector3) -> String:
+	var payload := JSON.stringify(ops) + "|" + ("1" if use_single else "0") + "|"
+	payload += "%.4f,%.4f,%.4f" % [center.x, center.y, center.z]
+	return "user://sculpt_cache/v%d_%s.res" % [SCULPT_CACHE_VERSION, payload.sha256_text()]
+
+static func load_cached_sculpture(path: String) -> ArrayMesh:
+	if _sculpture_mesh_cache.has(path):
+		var hit = _sculpture_mesh_cache[path]
+		return hit if hit is ArrayMesh else null
+	if not FileAccess.file_exists(path):
+		return null
+	var res = ResourceLoader.load(path, "ArrayMesh", ResourceLoader.CACHE_MODE_IGNORE)
+	if res is ArrayMesh and (res as ArrayMesh).get_surface_count() > 0:
+		_sculpture_mesh_cache[path] = res
+		return res
+	return null
+
+static func save_cached_sculpture(path: String, mesh: ArrayMesh) -> void:
+	if mesh == null or mesh.get_surface_count() == 0:
+		return
+	_sculpture_mesh_cache[path] = mesh
+	var dir_path := path.get_base_dir()
+	if not DirAccess.dir_exists_absolute(dir_path):
+		DirAccess.make_dir_recursive_absolute(dir_path)
+	ResourceSaver.save(mesh, path)
+	_prune_sculpture_cache(dir_path)
+
+# Кэш не должен расти бесконечно: при редактировании скульптуры каждая
+# версия даёт новый ключ. Держим не больше ~160 файлов, удаляя самые старые.
+static func _prune_sculpture_cache(dir_path: String) -> void:
+	var dir := DirAccess.open(dir_path)
+	if dir == null:
+		return
+	var files: Array = []
+	dir.list_dir_begin()
+	var fname := dir.get_next()
+	while fname != "":
+		if not dir.current_is_dir() and fname.begins_with("v%d_" % SCULPT_CACHE_VERSION) and fname.ends_with(".res"):
+			files.append(fname)
+		fname = dir.get_next()
+	dir.list_dir_end()
+	if files.size() <= 160:
+		return
+	files.sort_custom(func(a, b):
+		return FileAccess.get_modified_time(dir_path.path_join(a)) < FileAccess.get_modified_time(dir_path.path_join(b)))
+	var remove_count := files.size() - 120
+	for i in range(remove_count):
+		DirAccess.remove_absolute(dir_path.path_join(files[i]))
+
 # СНИМОК РЕДАКТОРА НА МОМЕНТ ЗАПУСКА ПЛЕЙТЕСТА.
 #
 # Возврат из Play не должен забирать ЖИВОЙ мир игры: за время теста блоки
@@ -78,6 +140,7 @@ static func read_scripts_from_json(path: String) -> Array:
 # Строит все блоки из массива словарей. parent - Node3D, куда добавляются блоки.
 # Возвращает массив созданных MeshInstance3D.
 static func build_world_from_data(parent: Node3D, blocks_data: Array) -> Array:
+	var _perf_t0 := Time.get_ticks_msec()
 	var created = []
 	for item in blocks_data:
 		if typeof(item) != TYPE_DICTIONARY:
@@ -88,6 +151,7 @@ static func build_world_from_data(parent: Node3D, blocks_data: Array) -> Array:
 	for b in created:
 		if b != null and is_instance_valid(b) and str(b.get_meta("type", "")) == "Sculpture":
 			_rebuild_sculpture_runtime(b)
+	print("[PERF] WorldBuilder.build_world_from_data: blocks=", created.size(), " ms=", Time.get_ticks_msec() - _perf_t0)
 	return created
 
 # Создаёт ОДИН блок из словаря данных.
@@ -257,6 +321,22 @@ static func _rebuild_sculpture_runtime(block: MeshInstance3D) -> void:
 	if scene == null:
 		return
 
+	var cache_path := sculpture_cache_path(ops, use_single, origin)
+	var cached := load_cached_sculpture(cache_path)
+	if cached != null:
+		block.mesh = cached
+		block.scale = Vector3.ONE
+		block.rotation = Vector3.ZERO
+		if use_single:
+			for i in range(cached.get_surface_count()):
+				block.set_surface_override_material(i, null)
+			_apply_runtime_sculpture_material(block)
+		else:
+			for i in range(cached.get_surface_count()):
+				block.set_surface_override_material(i, cached.surface_get_material(i))
+		_refresh_runtime_collision(block)
+		return
+
 	var root := _build_runtime_sculpture_csg(ops, not use_single)
 	root.visible = false
 	scene.add_child(root)
@@ -264,6 +344,50 @@ static func _rebuild_sculpture_runtime(block: MeshInstance3D) -> void:
 	var final_baked: ArrayMesh = root.bake_static_mesh()
 	root.queue_free()
 	if final_baked == null or final_baked.get_surface_count() == 0:
+		return
+
+	# ОДИН МАТЕРИАЛ НА ВСЕ КУСКИ — БЕЗ CSG-ПЕРЕСЕЧЕНИЙ.
+	#
+	# В игровом клиенте каждый union-операнд раньше пересекался с общим
+	# мешем в отдельном CSGCombiner3D с ожиданием кадра: 48 кусков =
+	# 48 кадров на скульптуру, а на старте мира их 14. Игрок видел
+	# многосекундную заморозку при загрузке. Если материал у всех кусков
+	# одинаковый, достаточно назначить его общему запечённому мешу.
+	var shared_entry: Dictionary = {}
+	var shared_sig := ""
+	var uniform_material := true
+	for entry in ops:
+		if typeof(entry) != TYPE_DICTIONARY:
+			continue
+		var ue: Dictionary = entry
+		if str(ue.get("op", "union")) == "subtract":
+			continue
+		var sig := _runtime_sculpture_material_signature(ue)
+		if shared_sig == "":
+			shared_sig = sig
+			shared_entry = ue
+		elif sig != shared_sig:
+			uniform_material = false
+			break
+	if uniform_material and shared_sig != "":
+		var local := ArrayMesh.new()
+		for si in range(final_baked.get_surface_count()):
+			var arrays := final_baked.surface_get_arrays(si)
+			var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+			for i in verts.size():
+				verts[i] = verts[i] - origin
+			arrays[Mesh.ARRAY_VERTEX] = verts
+			local.add_surface_from_arrays(final_baked.surface_get_primitive_type(si), arrays)
+		var shared_mat := _runtime_sculpture_op_material(shared_entry)
+		for i in range(local.get_surface_count()):
+			local.surface_set_material(i, shared_mat)
+		save_cached_sculpture(cache_path, local)
+		block.mesh = local
+		block.scale = Vector3.ONE
+		block.rotation = Vector3.ZERO
+		for i in range(local.get_surface_count()):
+			block.set_surface_override_material(i, local.surface_get_material(i))
+		_refresh_runtime_collision(block)
 		return
 
 	if use_single:
@@ -275,6 +399,7 @@ static func _rebuild_sculpture_runtime(block: MeshInstance3D) -> void:
 				verts[i] = verts[i] - origin
 			arrays[Mesh.ARRAY_VERTEX] = verts
 			local.add_surface_from_arrays(final_baked.surface_get_primitive_type(si), arrays)
+		save_cached_sculpture(cache_path, local)
 		block.mesh = local
 		block.scale = Vector3.ONE
 		block.rotation = Vector3.ZERO
@@ -334,6 +459,7 @@ static func _rebuild_sculpture_runtime(block: MeshInstance3D) -> void:
 			out.surface_set_material(idx, mat2)
 	if out.get_surface_count() == 0:
 		return
+	save_cached_sculpture(cache_path, out)
 	block.mesh = out
 	block.scale = Vector3.ONE
 	block.rotation = Vector3.ZERO
@@ -404,6 +530,19 @@ static func _build_runtime_sculpture_csg(ops: Array, with_materials: bool) -> CS
 		if with_materials and op != "subtract":
 			csg.material = _runtime_sculpture_op_material(e)
 	return root
+
+static func _runtime_sculpture_material_signature(op: Dictionary) -> String:
+	var bm: Dictionary = op.get("block", {}) as Dictionary
+	var sc = bm.get("world_scale", {})
+	var sx := float(sc.get("x", bm.get("size_x", 1.0))) if typeof(sc) == TYPE_DICTIONARY else float(bm.get("size_x", 1.0))
+	var sy := float(sc.get("y", bm.get("size_y", 1.0))) if typeof(sc) == TYPE_DICTIONARY else float(bm.get("size_y", 1.0))
+	var sz := float(sc.get("z", bm.get("size_z", 1.0))) if typeof(sc) == TYPE_DICTIONARY else float(bm.get("size_z", 1.0))
+	return "%s|%s|%.4f|%.3f,%.3f,%.3f" % [
+		str(bm.get("material", "Plastic")),
+		str(bm.get("color", "#FFFFFF")),
+		float(bm.get("transparency", 0.0)),
+		sx, sy, sz
+	]
 
 static func _runtime_sculpture_op_material(op: Dictionary) -> Material:
 	var bm: Dictionary = op.get("block", {}) as Dictionary

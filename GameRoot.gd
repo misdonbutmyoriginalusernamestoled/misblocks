@@ -149,10 +149,14 @@ func _ready():
 	NetworkManager.server_disconnected.connect(_on_server_disconnected)
 	
 	_build_environment()
+	var _perf_world := Time.get_ticks_msec()
 	_load_world()
+	print("[PERF] GameRoot._load_world: ms=", Time.get_ticks_msec() - _perf_world)
 	# Компоненты объектов (Sound/TextLabel/ClickDetector) строятся после мира —
 	# им нужны блоки и список сущностей.
+	var _perf_comp := Time.get_ticks_msec()
 	_build_components()
+	print("[PERF] GameRoot._build_components: ms=", Time.get_ticks_msec() - _perf_comp)
 	# Спавн откладываем на следующий кадр: коллайдеры блоков регистрируются
 	# в физическом пространстве только после первого physics-тика.
 	call_deferred("_spawn_player")
@@ -477,8 +481,10 @@ func _load_json(path: String) -> Dictionary:
 	var file = FileAccess.open(path, FileAccess.READ)
 	if file == null:
 		return {}
+	var _perf_t0 := Time.get_ticks_msec()
 	var text = file.get_as_text()
 	var parsed = JSON.parse_string(text)
+	print("[PERF] GameRoot._load_json: bytes=", text.length(), " parse_ms=", Time.get_ticks_msec() - _perf_t0)
 	if typeof(parsed) == TYPE_DICTIONARY:
 		return parsed
 	return {}

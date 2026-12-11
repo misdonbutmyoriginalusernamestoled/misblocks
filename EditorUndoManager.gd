@@ -201,6 +201,7 @@ func resync_after_restore(conn) -> void:
 	var gm = _get_game_main()
 	if conn == null or gm == null:
 		return
+	var _perf_t0 := Time.get_ticks_msec()
 	if conn.has_method("set_blocks"):
 		conn.set_blocks(gm.blocks)
 	else:
@@ -208,12 +209,15 @@ func resync_after_restore(conn) -> void:
 	if conn.has_method("clear_selection"):
 		conn.clear_selection()
 	if builder != null:
-		if builder.has_method("_refresh_entities_in_explorer"):
-			builder._refresh_entities_in_explorer()
-		if builder.has_method("_update_explorer_blocks"):
-			builder._update_explorer_blocks()
-		if builder.has_method("_refresh_scripts_in_explorer"):
-			builder._refresh_scripts_in_explorer()
+		# ОДНА перестройка дерева вместо трёх.
+		#
+		# update_entities / update_blocks / update_scripts пересобирают дерево
+		# целиком каждый раз — после Ctrl+Z это три синхронные перестройки
+		# подряд (~20-40 мс каждая на большом проекте). update_all_chunked
+		# обновляет все три списка и строит дерево порциями по кадрам.
+		if builder.has_method("_refresh_after_world_change"):
+			builder._refresh_after_world_change("", true)
+		print("[PERF] resync_after_restore: total_ms=", Time.get_ticks_msec() - _perf_t0)
 
 func backup_project_file() -> void:
 	if builder == null or builder.project_manager == null:

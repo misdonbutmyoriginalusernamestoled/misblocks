@@ -2633,26 +2633,15 @@ func _on_project_loaded(data: Dictionary):
 	# Регистрируем в Recent Projects
 	if project_manager:
 		_add_recent_project(project_manager.get_project_path())
-	# Обновляем ветку Scripts (GameMain уже обработал data к этому моменту)
-	call_deferred("_refresh_scripts_in_explorer")
-	# СУЩНОСТИ (Model/Folder/Light) ТОЖЕ ОБНОВЛЯЕМ.
+	# ОБНОВЛЕНИЕ ДЕРЕВА ПОСЛЕ ЗАГРУЗКИ — ОДНИМ ПОРЦИОННЫМ ПРОХОДОМ.
 	#
-	# Раньше при открытии проекта обновлялась только ветка Scripts. Блоки
-	# попадали в Explorer через Connector, а Model и Light — НЕТ: они
-	# оставались только в памяти GameMain, и в дереве их не было видно,
-	# хотя сам мир загружался и свет горел.
-	#
-	# Отложенно, потому что GameMain обрабатывает тот же сигнал и заполняет
-	# entities; к моменту вызова всё уже готово.
-	call_deferred("_refresh_entities_in_explorer")
-	# ВТОРОЙ ЗАХОД С ЗАДЕРЖКОЙ.
-	#
-	# Соединения на один сигнал вызываются в порядке подключения: GameMain
-	# подключается в Connector.init(), то есть РАНЬШЕ редактора. Но если
-	# GameMain оказался подключён позже (пересоздание мира), данные придут
-	# после нашего call_deferred — и дерево построится по пустому списку.
-	# Повторный вызов через кадр гарантирует, что entities уже заполнены.
-	_refresh_entities_later()
+	# Раньше здесь планировались три перестройки подряд: Scripts, Entities
+	# и ещё один Entities «на кадр позже», а Connector добавлял четвёртую.
+	# Каждая синхронно пересобирала всё дерево (20-40 мс на большом
+	# проекте) — открытие проекта заметно подвисало. Теперь один вызов
+	# update_all_chunked: все списки обновляются сразу, дерево строится
+	# порциями по кадрам, а запасной повтор остаётся внутри хелпера.
+	call_deferred("_refresh_entities_later")
 	# Если прошлая сессия завершилась аварийно, предложим восстановить
 	# более свежий аварийный снимок мира.
 	if not is_play_restore:
@@ -2726,9 +2715,7 @@ func _restore_recovery(data: Dictionary) -> void:
 		"scripts": data.get("scripts", []),
 	})
 	_finish_undo()
-	_refresh_entities_in_explorer()
-	_update_explorer_blocks()
-	_refresh_scripts_in_explorer()
+	_refresh_after_world_change("", true)
 	var conn = _ensure_connector()
 	if conn and conn.has_method("clear_selection"):
 		conn.clear_selection()
@@ -2736,9 +2723,15 @@ func _restore_recovery(data: Dictionary) -> void:
 
 
 # Обновление дерева на следующем кадре — страховка от порядка сигналов.
+# Все три списка обновляются одним порционным проходом; если GameMain ещё
+# не заполнил сущности (сигнал пришёл раньше), даём ему ещё один кадр.
 func _refresh_entities_later() -> void:
 	await get_tree().process_frame
-	_refresh_entities_in_explorer()
+	var gm = _get_game_main()
+	var ents: Array = gm.get_entities() if gm != null and gm.has_method("get_entities") else []
+	if ents.is_empty():
+		await get_tree().process_frame
+	_refresh_after_world_change("", true)
 
 func _on_project_saved(data: Dictionary):
 	print("UI: Project saved")

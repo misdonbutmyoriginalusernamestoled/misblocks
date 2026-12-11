@@ -445,6 +445,22 @@ func _build_sculpture_csg(ops: Array, with_materials: bool = false) -> CSGCombin
 			csg.material = _sculpture_op_material(e)
 	return root
 
+# Ключ материала операнда скульптуры: только то, что влияет на внешний вид
+# (цвет, прозрачность, материал поверхности, масштаб текстуры). Позиция и
+# форма куска в подпись не входят — они влияют только на геометрию.
+func _sculpture_material_signature(op: Dictionary) -> String:
+	var bm: Dictionary = op.get("block", {}) as Dictionary
+	var sc = bm.get("world_scale", {})
+	var sx := float(sc.get("x", bm.get("size_x", 1.0))) if typeof(sc) == TYPE_DICTIONARY else float(bm.get("size_x", 1.0))
+	var sy := float(sc.get("y", bm.get("size_y", 1.0))) if typeof(sc) == TYPE_DICTIONARY else float(bm.get("size_y", 1.0))
+	var sz := float(sc.get("z", bm.get("size_z", 1.0))) if typeof(sc) == TYPE_DICTIONARY else float(bm.get("size_z", 1.0))
+	return "%s|%s|%.4f|%.3f,%.3f,%.3f" % [
+		str(bm.get("material", "Plastic")),
+		str(bm.get("color", "#FFFFFF")),
+		float(bm.get("transparency", 0.0)),
+		sx, sy, sz
+	]
+
 func _sculpture_op_material(op: Dictionary) -> Material:
 	var bm: Dictionary = op.get("block", {}) as Dictionary
 	var color := Color(str(bm.get("color", "#FFFFFF")))
@@ -467,26 +483,75 @@ func _sculpture_arrays_to_local(arrays: Array, center: Vector3) -> Array:
 	return out
 
 func _bake_sculpture_mesh(ops: Array, use_single_color: bool = false, local_center: Vector3 = Vector3.ZERO) -> ArrayMesh:
+	var _perf_t0 := Time.get_ticks_msec()
+	var _perf_bake := 0
 	if ops.is_empty() or parent == null or not is_instance_valid(parent):
 		return null
+	var cache_path := WorldBuilder.sculpture_cache_path(ops, use_single_color, local_center)
+	var cached := WorldBuilder.load_cached_sculpture(cache_path)
+	if cached != null:
+		return cached
 	if use_single_color:
 		var root := _build_sculpture_csg(ops, false)
 		root.visible = false
 		parent.add_child(root)
 		await get_tree().process_frame
+		var _t := Time.get_ticks_msec()
 		var mesh: ArrayMesh = root.bake_static_mesh() if is_instance_valid(root) else null
+		_perf_bake += Time.get_ticks_msec() - _t
 		if is_instance_valid(root):
 			root.queue_free()
-		return _mesh_to_local(mesh, local_center)
+		print("[PERF] _bake_sculpture_mesh single: ops=", ops.size(), " bake_ms=", _perf_bake, " total_ms=", Time.get_ticks_msec() - _perf_t0)
+		var single_local := _mesh_to_local(mesh, local_center)
+		WorldBuilder.save_cached_sculpture(cache_path, single_local)
+		return single_local
 	var final_root := _build_sculpture_csg(ops, false)
 	final_root.visible = false
 	parent.add_child(final_root)
 	await get_tree().process_frame
+	var _t2 := Time.get_ticks_msec()
 	var final_baked: ArrayMesh = final_root.bake_static_mesh() if is_instance_valid(final_root) else null
+	_perf_bake += Time.get_ticks_msec() - _t2
 	if is_instance_valid(final_root):
 		final_root.queue_free()
 	if final_baked == null or final_baked.get_surface_count() == 0:
 		return null
+	# ВСЕ ОПЕРАЦИИ С ОДНИМ МАТЕРИАЛОМ — БЕЗ 48 ПЕРЕСЕЧЕНИЙ.
+	#
+	# Раньше для каждого union-операнда строился отдельный CSGCombiner3D
+	# (запечённый общий меш ∩ операнд) и ждалось по кадру. Скульптура из
+	# 48 кусков — 48 кадров, а при 14 скульптурах в проекте — почти 700
+	# CSG-построений: редактор замирал на несколько секунд после каждого
+	# Ctrl+Z (см. отчёт [PERF] _bake_sculpture_mesh parts total_ms≈4100).
+	# Если материал у всех кусков одинаковый (типичный случай: стекло,
+	# один цвет), пересечения не нужны вовсе: общий запечённый меш УЖЕ
+	# содержит всю геометрию, достаточно назначить ему этот материал.
+	var shared_entry: Dictionary = {}
+	var shared_sig := ""
+	var uniform_material := true
+	for entry in ops:
+		if typeof(entry) != TYPE_DICTIONARY:
+			continue
+		var ue: Dictionary = entry
+		if str(ue.get("op", "union")) == "subtract":
+			continue
+		var sig := _sculpture_material_signature(ue)
+		if shared_sig == "":
+			shared_sig = sig
+			shared_entry = ue
+		elif sig != shared_sig:
+			uniform_material = false
+			break
+	if uniform_material and shared_sig != "":
+		var local_mesh := _mesh_to_local(final_baked, local_center)
+		if local_mesh != null:
+			var shared_mat := _sculpture_op_material(shared_entry)
+			for si in range(local_mesh.get_surface_count()):
+				local_mesh.surface_set_material(si, shared_mat)
+		print("[PERF] _bake_sculpture_mesh uniform: ops=", ops.size(),
+				" bake_ms=", _perf_bake, " total_ms=", Time.get_ticks_msec() - _perf_t0)
+		WorldBuilder.save_cached_sculpture(cache_path, local_mesh)
+		return local_mesh
 	var out := ArrayMesh.new()
 	for entry in ops:
 		if typeof(entry) != TYPE_DICTIONARY:
@@ -523,7 +588,9 @@ func _bake_sculpture_mesh(ops: Array, use_single_color: bool = false, local_cent
 		comb.visible = false
 		parent.add_child(comb)
 		await get_tree().process_frame
+		var _t3 := Time.get_ticks_msec()
 		var part_mesh: ArrayMesh = comb.bake_static_mesh() if is_instance_valid(comb) else null
+		_perf_bake += Time.get_ticks_msec() - _t3
 		if is_instance_valid(comb):
 			comb.queue_free()
 		if part_mesh == null or part_mesh.get_surface_count() == 0:
@@ -534,6 +601,8 @@ func _bake_sculpture_mesh(ops: Array, use_single_color: bool = false, local_cent
 			arrays = _sculpture_arrays_to_local(arrays, local_center)
 			out.add_surface_from_arrays(part_mesh.surface_get_primitive_type(si), arrays)
 			out.surface_set_material(out.get_surface_count() - 1, mat)
+	print("[PERF] _bake_sculpture_mesh parts: ops=", ops.size(), " bake_ms=", _perf_bake, " total_ms=", Time.get_ticks_msec() - _perf_t0)
+	WorldBuilder.save_cached_sculpture(cache_path, out)
 	return out
 
 func _mesh_to_local(mesh: ArrayMesh, center: Vector3) -> ArrayMesh:
@@ -623,6 +692,11 @@ func _sculpture_rebase_ops(ops: Array, from_origin: Vector3, to_origin: Vector3,
 		out.append(e)
 	return out
 
+func _sculpture_mesh_key(ops: Array, use_single: bool, center: Vector3) -> String:
+	var payload := JSON.stringify(ops) + "|" + ("1" if use_single else "0") + "|"
+	payload += "%.4f,%.4f,%.4f" % [center.x, center.y, center.z]
+	return payload.sha256_text()
+
 func _rebuild_sculpture_geometry(block, metadata: Dictionary, serial: int = -1) -> bool:
 	var ops = metadata.get("sculpture_ops", [])
 	if typeof(ops) != TYPE_ARRAY or (ops as Array).is_empty():
@@ -650,6 +724,19 @@ func _rebuild_sculpture_geometry(block, metadata: Dictionary, serial: int = -1) 
 	metadata["sculpture_ops"] = (ops as Array).duplicate(true)
 	block.set_meta("sculpture_ops", (ops as Array).duplicate(true))
 	var use_single_color := bool(metadata.get("sculpture_use_single_color", false))
+	# ПОВТОРНЫЙ ПЕРЕСЧЁТ НЕ НУЖЕН, ЕСЛИ ГЕОМЕТРИЯ НЕ ИЗМЕНИЛАСЬ.
+	#
+	# Отмена действия восстанавливает мир и заново ставит в очередь
+	# пересборку КАЖДОЙ скульптуры. До этой проверки 14 скульптур по 48
+	# кусков заново пеклись на каждый Ctrl+Z (несколько секунд фриза),
+	# хотя меш уже лежит на блоке и совпадает с метаданными. Ключ
+	# учитывает операции, центр и режим цвета: изменение формы, цвета
+	# кусков или перемещение скульптуры его меняет и пересборка идёт.
+	var mesh_key := _sculpture_mesh_key(ops, use_single_color, target_pos)
+	if str(block.get_meta("_sculpt_mesh_hash", "")) == mesh_key:
+		var cur_mesh = block.mesh
+		if cur_mesh is Mesh and (cur_mesh as Mesh).get_surface_count() > 0:
+			return true
 	var mesh: ArrayMesh = await _bake_sculpture_mesh(ops, use_single_color, target_pos)
 	if not is_instance_valid(block):
 		return false
@@ -692,15 +779,18 @@ func _rebuild_sculpture_geometry(block, metadata: Dictionary, serial: int = -1) 
 	metadata["sculpt_origin_y"] = final_origin.y
 	metadata["sculpt_origin_z"] = final_origin.z
 	metadata["sculpt_origin_basis"] = [1,0,0,0,1,0,0,0,1]
+	block.set_meta("_sculpt_mesh_hash", mesh_key)
 	return true
 
 func _deferred_rebuild_sculpture(block_id: String) -> void:
+	var _perf_t0 := Time.get_ticks_msec()
 	var block = get_block_by_id(block_id)
 	if block == null or not block_metadata.has(block):
 		return
 	var meta: Dictionary = block_metadata[block]
 	if str(meta.get("type", "")) != "Sculpture":
 		return
+	var hash_before := str(block.get_meta("_sculpt_mesh_hash", ""))
 	var serial := int(block.get_meta("_sculpt_rebuild_serial", 0)) + 1
 	block.set_meta("_sculpt_rebuild_serial", serial)
 	await _rebuild_sculpture_geometry(block, meta, serial)
@@ -709,7 +799,12 @@ func _deferred_rebuild_sculpture(block_id: String) -> void:
 	if int(block.get_meta("_sculpt_rebuild_serial", -1)) != serial:
 		return
 	block_metadata[block] = meta
-	_sync_blocks_to_project()
+	var changed := str(block.get_meta("_sculpt_mesh_hash", "")) != hash_before
+	if changed:
+		_sync_blocks_to_project()
+		print("[PERF] _deferred_rebuild_sculpture: id=", block_id,
+				" ops=", (meta.get("sculpture_ops", []) as Array).size(),
+				" ms=", Time.get_ticks_msec() - _perf_t0)
 
 var _id_counter = 0
 func _generate_unique_id() -> String:
@@ -4047,6 +4142,7 @@ func get_world_snapshot() -> Dictionary:
 func restore_world_snapshot(snapshot: Dictionary) -> void:
 	if snapshot.is_empty():
 		return
+	var _perf_t0 := Time.get_ticks_msec()
 	var blocks_data = snapshot.get("blocks", [])
 	var entities_data = snapshot.get("entities", [])
 	var scripts_data = snapshot.get("scripts", [])
@@ -4102,8 +4198,10 @@ func restore_world_snapshot(snapshot: Dictionary) -> void:
 	_sync_scripts_to_project()
 	print("♻️ World restored: ", blocks.size(), " blocks, ", entities.size(),
 			" entities, ", scripts.size(), " scripts")
+	print("[PERF] restore_world_snapshot: ms=", Time.get_ticks_msec() - _perf_t0)
 
 func _restore_blocks_reconcile(blocks_data: Array) -> void:
+	var _perf_t0 := Time.get_ticks_msec()
 	var old_blocks: Array = blocks.duplicate()
 	var old_meta: Dictionary = block_metadata.duplicate()
 	var old_by_id: Dictionary = {}
@@ -4138,6 +4236,7 @@ func _restore_blocks_reconcile(blocks_data: Array) -> void:
 	for b in old_blocks:
 		if not kept.has(b) and is_instance_valid(b):
 			b.queue_free()
+	print("[PERF] _restore_blocks_reconcile: blocks=", blocks.size(), " ms=", Time.get_ticks_msec() - _perf_t0)
 
 func _get_all_blocks_data() -> Array:
 	# Собирает данные ВСЕХ блоков из живой сцены. Параметры позиции/размера/

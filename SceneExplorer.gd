@@ -408,6 +408,7 @@ var _skip_single_emit := false
 func _rebuild_tree():
 	if _updating:
 		return
+	var _perf_t0 := Time.get_ticks_msec()
 	_updating = true
 	_suppress_selection_signals()
 	_finish_edit()
@@ -481,6 +482,9 @@ func _rebuild_tree():
 		_apply_search_filter()
 	
 	_updating = false
+	print("[PERF] SceneExplorer._rebuild_tree: blocks=", blocks.size(),
+			" entities=", entities.size(), " scripts=", scripts.size(),
+			" ms=", Time.get_ticks_msec() - _perf_t0)
 
 
 func update_all_chunked(new_entities: Array, new_scripts: Array, new_blocks: Array, on_done: Callable = Callable()) -> void:

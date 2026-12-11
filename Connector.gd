@@ -423,7 +423,10 @@ func _update_explorer():
 		# ОДНА перестройка дерева на все три списка.
 		var ents: Array = game_main.get_entities() if game_main != null and game_main.has_method("get_entities") else []
 		var scrs: Array = game_main.get_scripts() if game_main != null and game_main.has_method("get_scripts") else []
-		if explorer_ref.has_method("update_all"):
+		if explorer_ref.has_method("update_all_chunked"):
+			# Порционная перестройка: не держим кадр на большом проекте.
+			explorer_ref.update_all_chunked(ents, scrs, blocks)
+		elif explorer_ref.has_method("update_all"):
 			explorer_ref.update_all(ents, scrs, blocks)
 		else:
 			if explorer_ref.has_method("update_entities"):
