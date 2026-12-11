@@ -1180,6 +1180,18 @@ func _on_net_message(sender: int, msg: String, data: Dictionary):
 				var script_event := str(data.get("event", ""))
 				if not parent_id.is_empty() and script_event in ["OnClick", "OnRightClick", "OnWheelClick"]:
 					_emit_component_event(parent_id, script_event)
+		NetProtocol.MSG_SOUND:
+			var sound_id := str(data.get("id", ""))
+			var sound_action := str(data.get("action", ""))
+			if sound_action == "play":
+				_sound_play_local(sound_id)
+			elif sound_action == "stop":
+				_sound_stop_local(sound_id)
+			if NetworkManager.is_host:
+				NetworkManager.broadcast(NetProtocol.MSG_SOUND, {
+					"id": sound_id,
+					"action": sound_action,
+				})
 
 func _on_hello(sender: int, data: Dictionary):
 	if not NetworkManager.is_host:
@@ -2772,7 +2784,19 @@ func get_value_entity_for_parent(parent_id: String) -> String:
 	return ""
 
 # Управление воспроизведением звука (script.parent.sound.play() / stop()).
+# Хост — источник истины: он играет звук и рассылает событие остальным.
+# Клиентский вызов уходит хосту, чтобы звук услышали все, а не только автор.
 func sound_play(entity_id: String) -> bool:
+	if is_online and NetworkManager.is_networked():
+		if not NetworkManager.is_host:
+			NetworkManager.send_to(1, NetProtocol.MSG_SOUND, {"id": entity_id, "action": "play"})
+			return true
+		var ok := _sound_play_local(entity_id)
+		NetworkManager.broadcast(NetProtocol.MSG_SOUND, {"id": entity_id, "action": "play"})
+		return ok
+	return _sound_play_local(entity_id)
+
+func _sound_play_local(entity_id: String) -> bool:
 	if not _world_sounds.has(entity_id):
 		return false
 	var n: Node = _world_sounds[entity_id]
@@ -2782,6 +2806,16 @@ func sound_play(entity_id: String) -> bool:
 	return true
 
 func sound_stop(entity_id: String) -> bool:
+	if is_online and NetworkManager.is_networked():
+		if not NetworkManager.is_host:
+			NetworkManager.send_to(1, NetProtocol.MSG_SOUND, {"id": entity_id, "action": "stop"})
+			return true
+		var ok := _sound_stop_local(entity_id)
+		NetworkManager.broadcast(NetProtocol.MSG_SOUND, {"id": entity_id, "action": "stop"})
+		return ok
+	return _sound_stop_local(entity_id)
+
+func _sound_stop_local(entity_id: String) -> bool:
 	if not _world_sounds.has(entity_id):
 		return false
 	var n: Node = _world_sounds[entity_id]
