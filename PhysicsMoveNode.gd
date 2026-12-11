@@ -321,6 +321,17 @@ func _physics_process(_delta: float) -> void:
 				body3d.axis_lock_angular_z = true
 				body3d.angular_damp = maxf(body3d.angular_damp, 8.0)
 				body3d.angular_velocity = Vector3(0.0, body3d.angular_velocity.y, 0.0)
+				# Материал без отскока: микровыступы на рельсах больше не
+				# подбрасывают состав вверх.
+				if not body3d.has_meta("train_stable"):
+					var mat := PhysicsMaterial.new()
+					mat.friction = 1.0
+					mat.bounce = 0.0
+					mat.rough = true
+					mat.absorbent = true
+					body3d.physics_material_override = mat
+					body3d.linear_damp = maxf(body3d.linear_damp, 0.35)
+					body3d.set_meta("train_stable", true)
 			# Метка «этим телом управляет PhysicsMove». Игрок не толкает
 			# такой транспорт (см. Player._push_rigid_bodies), иначе состав
 			# можно сдвинуть/опрокинуть персонажем.
@@ -378,6 +389,12 @@ func _physics_process(_delta: float) -> void:
 					if horiz.length() > speed:
 						horiz = horiz.normalized() * speed
 						body.linear_velocity = Vector3(horiz.x, v2.y, horiz.z)
+			# Микровыступ не должен подбрасывать вагон: гасим только
+			# положительную вертикальную скорость, не мешая падению.
+			if keep_upright:
+				var vy: float = body3d.linear_velocity.y
+				if vy > 0.01:
+					body3d.linear_velocity.y = vy * 0.15
 
 # Текущая скорость сборки вдоль направления тяги (со знаком: минус — едет
 # назад). Скрипты используют это как `physicsmove.speed`.
