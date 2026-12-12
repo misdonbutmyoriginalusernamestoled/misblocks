@@ -32,6 +32,8 @@ var _rail_lens: Array = []
 var _rail_timer := 0.0
 var _rail_dir_smooth := Vector3.ZERO
 var _stuck := {}
+var _wall_check_at: Dictionary = {}
+var _wall_state: Dictionary = {}
 
 
 func setup(gm: Node, data: Dictionary) -> void:
@@ -242,6 +244,11 @@ func _apply_anti_stuck(body: RigidBody3D, dir: Vector3, force: float, speed: flo
 func _physics_process(_delta: float) -> void:
 	if not bool(entity.get("Enabled", true)):
 		return
+	# В мультиплеере движением транспорта управляет хост: его трансформы
+	# приходят через block_state. Локальная симуляция у гостя спорит с ними
+	# (поезд дёргается, останавливается и едет назад) и грузит физику.
+	if NetworkManager != null and NetworkManager.is_networked() and not NetworkManager.is_host:
+		return
 	var use_own := bool(entity.get("UseOwnDirection", false))
 	var dir := _as_vec3(entity.get("LookVector", {"x": 0, "y": 1, "z": 0}))
 	# LookVector — обычный 3D-вектор тяги (как VectorForce.Force в Roblox):
@@ -375,25 +382,30 @@ func _physics_process(_delta: float) -> void:
 			_apply_anti_stuck(body3d, use_dir, force, speed, _delta, body_key)
 			# Автоторможение перед стеной: луч на высоте кузова не цепляет
 			# пол/рельсы, но видит препятствие впереди.
-			var wall_ahead := false
+			var wall_ahead := bool(_wall_state.get(body_key, false))
 			if keep_upright and speed > 0.5 and use_dir.length_squared() > 0.001:
-				var space := body3d.get_world_3d().direct_space_state
-				if space != null:
-					var from := body3d.global_position + Vector3.UP * 0.7
-					var forward := use_dir.normalized()
-					var look := clampf(speed * 0.9 + 0.8, 1.2, 8.0)
-					var query := PhysicsRayQueryParameters3D.new()
-					query.from = from
-					query.to = from + forward * look
-					query.collision_mask = 1
-					query.exclude = [body3d.get_rid()]
-					var hit := space.intersect_ray(query)
-					if not hit.is_empty():
-						var hit_normal: Vector3 = hit.get("normal", Vector3.UP)
-						var hit_collider = hit.get("collider")
-						var other_mover := hit_collider is Node and (hit_collider as Node).has_meta("physics_move")
-						if hit_normal.y < 0.5 and not other_mover:
-							wall_ahead = true
+				var now_ms := Time.get_ticks_msec()
+				if now_ms >= int(_wall_check_at.get(body_key, 0)):
+					_wall_check_at[body_key] = now_ms + 120
+					var space := body3d.get_world_3d().direct_space_state
+					if space != null:
+						var from := body3d.global_position + Vector3.UP * 0.7
+						var forward := use_dir.normalized()
+						var look := clampf(speed * 0.9 + 0.8, 1.2, 8.0)
+						var query := PhysicsRayQueryParameters3D.new()
+						query.from = from
+						query.to = from + forward * look
+						query.collision_mask = 1
+						query.exclude = [body3d.get_rid()]
+						var hit := space.intersect_ray(query)
+						wall_ahead = false
+						if not hit.is_empty():
+							var hit_normal: Vector3 = hit.get("normal", Vector3.UP)
+							var hit_collider = hit.get("collider")
+							var other_mover := hit_collider is Node and (hit_collider as Node).has_meta("physics_move")
+							if hit_normal.y < 0.5 and not other_mover:
+								wall_ahead = true
+						_wall_state[body_key] = wall_ahead
 			if force != 0.0:
 				body.apply_central_force(use_dir * force)
 			if speed > 0.0:
