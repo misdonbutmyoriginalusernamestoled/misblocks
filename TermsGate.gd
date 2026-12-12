@@ -40,12 +40,14 @@ func _ready() -> void:
 	add_child(center)
 
 	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(560, 0)
+	var view_w: float = get_viewport().get_visible_rect().size.x
+	var panel_w: float = minf(560.0, maxf(280.0, view_w - 24.0))
+	panel.custom_minimum_size = Vector2(panel_w, 0)
 	panel.add_theme_stylebox_override("panel", StylesheetScript.popup_window_style())
 	center.add_child(panel)
 
 	var col := VBoxContainer.new()
-	col.custom_minimum_size = Vector2(540, 0)
+	col.custom_minimum_size = Vector2(minf(540.0, panel_w - 20.0), 0)
 	col.add_theme_constant_override("separation", 14)
 	panel.add_child(col)
 
@@ -97,25 +99,6 @@ func _ready() -> void:
 		if ev is InputEventMouseButton and ev.pressed and ev.button_index == MOUSE_BUTTON_LEFT:
 			_check.toggle())
 	row.add_child(text)
-
-	var style_row := HBoxContainer.new()
-	style_row.add_theme_constant_override("separation", 10)
-	col.add_child(style_row)
-	var style_check = SnapCheckScript.new()
-	style_check.set_checked(SettingsScript.get_editor_theme() != "light")
-	style_check.toggled.connect(func(on: bool):
-		SettingsScript.set_editor_theme("dark" if on else "light"))
-	style_row.add_child(style_check)
-	var style_text := Label.new()
-	style_text.text = "Editor style UI"
-	style_text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	style_text.add_theme_font_size_override("font_size", 13)
-	style_text.add_theme_color_override("font_color", StylesheetScript.BUTTON_TEXT)
-	style_text.mouse_filter = Control.MOUSE_FILTER_STOP
-	style_text.gui_input.connect(func(ev: InputEvent):
-		if ev is InputEventMouseButton and ev.pressed and ev.button_index == MOUSE_BUTTON_LEFT:
-			style_check.toggle())
-	style_row.add_child(style_text)
 
 	var buttons := HBoxContainer.new()
 	buttons.alignment = BoxContainer.ALIGNMENT_END

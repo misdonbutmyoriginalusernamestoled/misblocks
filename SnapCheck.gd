@@ -15,7 +15,7 @@ class_name SnapCheck
 
 signal toggled(value: bool)
 
-const BOX_SIZE := 18.0
+const BOX_SIZE := 24.0
 
 var checked := true
 
