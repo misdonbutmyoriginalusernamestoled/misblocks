@@ -96,10 +96,13 @@ var net_send_interval := 0.04     # 25 Гц - отправка позиции к
 # Синхронизация движущихся блоков (поезда, платформы, серверные скрипты).
 # Хост сравнивает трансформы с прошлым тиком и рассылает только изменения;
 # гости плавно подтягивают блоки к последней присланной позе.
-const NET_BLOCK_INTERVAL := 0.05
+const NET_BLOCK_INTERVAL := 0.04
 var net_block_timer := 0.0
 const NET_ENTITY_INTERVAL := 0.4
 var _net_entity_timer := 0.0
+const NET_PROPS_INTERVAL := 0.12
+var _net_props_timer := 0.0
+var _net_props_cache: Dictionary = {}
 var _net_block_cache: Dictionary = {}
 var _net_block_targets: Dictionary = {}
 var _was_network_host := false
@@ -315,6 +318,7 @@ func _process(delta):
 			}, true)
 	if NetworkManager.is_host:
 		_broadcast_block_state(delta)
+		_broadcast_block_props(delta)
 		_broadcast_entity_state(delta)
 	else:
 		_apply_block_state(delta)
@@ -1403,6 +1407,9 @@ func _on_net_message(sender: int, msg: String, data: Dictionary):
 		NetProtocol.MSG_ENTITY_STATE:
 			if not NetworkManager.is_host:
 				_apply_entity_state(data)
+		NetProtocol.MSG_BLOCK_PROPS:
+			if not NetworkManager.is_host:
+				_apply_block_props(data)
 		NetProtocol.MSG_SCRIPT_EVENT:
 			if NetworkManager.is_host:
 				var parent_id := str(data.get("parentId", ""))
@@ -1716,6 +1723,24 @@ func _unfreeze_networked_bodies() -> void:
 		(body as RigidBody3D).sleeping = false
 
 
+func _freeze_guest_bodies() -> void:
+	var seen := {}
+	for raw in _world_blocks.values():
+		if not (raw is Node3D) or not is_instance_valid(raw):
+			continue
+		if not raw.has_meta("physics_body"):
+			continue
+		var body = raw.get_meta("physics_body")
+		if not (body is RigidBody3D) or not is_instance_valid(body):
+			continue
+		var body_id := int((body as Object).get_instance_id())
+		if seen.has(body_id):
+			continue
+		seen[body_id] = true
+		(body as RigidBody3D).freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
+		(body as RigidBody3D).freeze = true
+
+
 func _transform_to_array(xf: Transform3D) -> Array:
 	var b := xf.basis
 	return [
@@ -1796,6 +1821,71 @@ func _broadcast_block_state(delta: float) -> void:
 # Сварная сборка (поезд) имеет ОДНО RigidBody3D на много блоков. Шлём позу
 # тела один раз, а не по пакету на каждый блок; гости двигают тело, и все
 # дочерние меши едут вместе с ним.
+func _broadcast_block_props(delta: float) -> void:
+	_net_props_timer += delta
+	if _net_props_timer < NET_PROPS_INTERVAL:
+		return
+	_net_props_timer = 0.0
+	if _world_blocks.is_empty():
+		return
+	if _net_props_cache.is_empty():
+		for raw_id in _world_blocks:
+			var block0 = _world_blocks[raw_id]
+			if block0 is Node3D and is_instance_valid(block0):
+				_net_props_cache[str(raw_id)] = JSON.stringify(_block_props_view(block0))
+		return
+	var items: Array = []
+	for raw_id in _world_blocks:
+		var block = _world_blocks[raw_id]
+		if not (block is Node3D) or not is_instance_valid(block):
+			continue
+		var props := _block_props_view(block)
+		var key := JSON.stringify(props)
+		if str(_net_props_cache.get(str(raw_id), "")) == key:
+			continue
+		_net_props_cache[str(raw_id)] = key
+		items.append({"id": str(raw_id), "p": props})
+	if not items.is_empty():
+		NetworkManager.broadcast(NetProtocol.MSG_BLOCK_PROPS, {"items": items}, true)
+
+
+func _block_props_view(block: Node) -> Dictionary:
+	return {
+		"tr": clampf(float(block.get_meta("transparency", 0.0)), 0.0, 1.0),
+		"cc": bool(block.get_meta("can_collide", true)),
+		"col": str(block.get_meta("color", "#FFFFFF")),
+		"mat": str(block.get_meta("material", "Plastic")),
+	}
+
+
+func _apply_block_props(data: Dictionary) -> void:
+	var items = data.get("items", [])
+	if not (items is Array):
+		return
+	for raw in items:
+		if not (raw is Dictionary):
+			continue
+		var item: Dictionary = raw
+		var block = _world_blocks.get(str(item.get("id", "")), null)
+		if not (block is MeshInstance3D) or not is_instance_valid(block):
+			continue
+		var props = item.get("p", {})
+		if not (props is Dictionary):
+			continue
+		var transparency := clampf(float((props as Dictionary).get("tr", block.get_meta("transparency", 0.0))), 0.0, 1.0)
+		var can_collide := bool((props as Dictionary).get("cc", block.get_meta("can_collide", true)))
+		var color := str((props as Dictionary).get("col", block.get_meta("color", "#FFFFFF")))
+		var material_name := str((props as Dictionary).get("mat", block.get_meta("material", "Plastic")))
+		block.set_meta("transparency", transparency)
+		block.set_meta("can_collide", can_collide)
+		block.set_meta("color", color)
+		block.set_meta("material", material_name)
+		var shape := str(block.get_meta("type", "Cube"))
+		if shape != "Sculpture":
+			WorldBuilder.apply_material(block, color, transparency, shape, material_name)
+		BlockPhysics.apply_can_collide(block)
+
+
 func _broadcast_entity_state(delta: float) -> void:
 	_net_entity_timer += delta
 	if _net_entity_timer < NET_ENTITY_INTERVAL:
@@ -1937,7 +2027,12 @@ func _apply_block_state(delta: float) -> void:
 			continue
 		if is_body and body is RigidBody3D:
 			var current: Transform3D = (body as Node3D).global_transform
-			if current.origin.distance_squared_to(target.origin) < 0.0004:
+			if (body as RigidBody3D).freeze and not NetworkManager.is_host:
+				# Frozen guest body: the target already includes velocity
+				# extrapolation, so follow it directly instead of lerping and
+				# creating a visible catch-up stutter.
+				(body as Node3D).global_transform = target
+			elif current.origin.distance_squared_to(target.origin) < 0.0004:
 				(body as Node3D).global_transform = target
 			else:
 				# Slerp только по повороту: Transform3D.interpolate_with на
@@ -2087,6 +2182,9 @@ func _start_scripts(scripts_data: Array):
 	lua_rt.on_error = Callable(self, "_on_script_error")
 	# Карта id -> блок для привязки apperance
 	_world_blocks.clear()
+	_net_block_cache.clear()
+	_net_block_targets.clear()
+	_net_props_cache.clear()
 	for child in world_root.get_children():
 		if child is MeshInstance3D and child.has_meta("id"):
 			_world_blocks[str(child.get_meta("id"))] = child
@@ -2240,6 +2338,9 @@ func _build_lights():
 	# Карта id -> блок (блоки уже построены в world_root) — нужна, чтобы свет
 	# стал ребёнком своего блока и поворачивался вместе с ним.
 	_world_blocks.clear()
+	_net_block_cache.clear()
+	_net_block_targets.clear()
+	_net_props_cache.clear()
 	for child in world_root.get_children():
 		if child is MeshInstance3D and child.has_meta("id"):
 			_world_blocks[str(child.get_meta("id"))] = child
@@ -2333,6 +2434,9 @@ func _sync_light_node(entity: Dictionary):
 func _build_components() -> void:
 	# Карта id -> блок (блоки уже построены в world_root)
 	_world_blocks.clear()
+	_net_block_cache.clear()
+	_net_block_targets.clear()
+	_net_props_cache.clear()
 	for child in world_root.get_children():
 		if child is MeshInstance3D and child.has_meta("id"):
 			_world_blocks[str(child.get_meta("id"))] = child
@@ -2386,6 +2490,11 @@ func _build_components() -> void:
 	# заполнялся только в _sync_click_node, поэтому без ClickDetector
 	# события касания не приходили вовсе.
 	_register_script_touch_blocks()
+	# Guests do not own physics: wait for the host's block_state and keep every
+	# body kinematic until then, otherwise gravity and collisions can pull the
+	# train or a door away from the host's authoritative transform.
+	if is_online and not NetworkManager.is_host:
+		_freeze_guest_bodies()
 
 
 # Компонент TouchDetector: помечает блок/модель (и все её блоки) зоной

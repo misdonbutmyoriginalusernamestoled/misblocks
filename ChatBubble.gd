@@ -24,7 +24,7 @@ func setup(top_height: float) -> void:
 	background.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	background.no_depth_test = true
 	background.modulate = Color(0.04, 0.05, 0.07, 0.9)
-	background.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR
+	background.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
 	add_child(background)
 
 	label = Label3D.new()
@@ -60,7 +60,7 @@ func say(text: String) -> void:
 
 	label.width = int(round(width_world / PIXEL_SIZE))
 	label.text = clean
-	var texture_world := 64.0 * PIXEL_SIZE
+	var texture_world := 256.0 * PIXEL_SIZE
 	background.scale = Vector3(width_world / texture_world, height_world / texture_world, 1.0)
 	# Anchor the bubble by its bottom edge so it grows upward from the head.
 	background.position = Vector3(0, height_world * 0.5, 0)
@@ -89,22 +89,21 @@ func _process(delta: float) -> void:
 		_fading = true
 
 func _bubble_texture() -> ImageTexture:
-	const SIZE := 64
-	const RADIUS := 14
+	const SIZE := 256
+	const RADIUS := 58.0
 	var image := Image.create(SIZE, SIZE, false, Image.FORMAT_RGBA8)
 	image.fill(Color(0, 0, 0, 0))
+	var half := float(SIZE) * 0.5
+	var inner := half - RADIUS
 	for y in range(SIZE):
 		for x in range(SIZE):
-			var dx := 0
-			var dy := 0
-			if x < RADIUS:
-				dx = RADIUS - x
-			elif x >= SIZE - RADIUS:
-				dx = x - (SIZE - RADIUS - 1)
-			if y < RADIUS:
-				dy = RADIUS - y
-			elif y >= SIZE - RADIUS:
-				dy = y - (SIZE - RADIUS - 1)
-			if dx * dx + dy * dy <= RADIUS * RADIUS:
-				image.set_pixel(x, y, Color(1, 1, 1, 1))
+			var qx := absf(float(x) + 0.5 - half) - inner
+			var qy := absf(float(y) + 0.5 - half) - inner
+			var outside := Vector2(maxf(qx, 0.0), maxf(qy, 0.0)).length()
+			var inside := minf(maxf(qx, qy), 0.0)
+			var distance := outside + inside - RADIUS
+			var alpha := clampf(0.5 - distance, 0.0, 1.0)
+			if alpha > 0.0:
+				image.set_pixel(x, y, Color(1, 1, 1, alpha))
+	image.generate_mipmaps()
 	return ImageTexture.create_from_image(image)
