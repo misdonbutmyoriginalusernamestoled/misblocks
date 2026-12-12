@@ -16,6 +16,7 @@ extends CharacterBody3D
 # Слои: персонаж = 2, коллизии — только блоки мира (слой 1).
 
 const AvatarRigScript = preload("res://AvatarRig.gd")
+const ChatBubbleScript = preload("res://ChatBubble.gd")
 const Materials = preload("res://Materials.gd")
 # Пользовательские настройки камеры (чувствительность и инверсия осей).
 const SettingsScript = preload("res://Settings.gd")
@@ -95,6 +96,7 @@ var _eye_base := 0.0
 
 var camera: Camera3D
 var rig: AvatarRig = null
+var chat_bubble = null
 
 # ==================== ЗДОРОВЬЕ И СМЕРТЬ ====================
 # Возможность умереть: здоровье, урон и смерть с разлётом частей тела.
@@ -200,8 +202,27 @@ func _ready():
 	collision_mask = 1             # только блоки/земля мира
 	_spawn_position = global_position
 	_build_rig()
+	_build_chat_bubble()
 	_build_collision()
 	_build_camera()
+
+
+func _build_chat_bubble() -> void:
+	if chat_bubble != null and is_instance_valid(chat_bubble):
+		chat_bubble.queue_free()
+	var top := 2.4
+	if rig != null:
+		top = rig.top_from_center + 0.55
+	chat_bubble = ChatBubbleScript.new()
+	chat_bubble.name = "ChatBubble"
+	chat_bubble.setup(top)
+	add_child(chat_bubble)
+
+
+func show_chat(text: String) -> void:
+	if chat_bubble == null:
+		return
+	chat_bubble.say(text)
 
 
 # ---------------------------------------------------------------- модель

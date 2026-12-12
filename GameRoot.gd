@@ -748,8 +748,35 @@ func _setup_client_chat() -> void:
 	_chat_service.name = "ClientChat"
 	add_child(_chat_service)
 	_chat_service.setup(self)
+	if not _chat_service.line_added.is_connected(_on_chat_line):
+		_chat_service.line_added.connect(_on_chat_line)
 	if hud != null and hud.has_method("attach_chat"):
 		hud.attach_chat(_chat_service)
+
+
+func _on_chat_line(from: String, text: String, kind: String) -> void:
+	if kind != "public":
+		return
+	var actor := _find_chat_actor(from)
+	if actor != null and actor.has_method("show_chat"):
+		actor.show_chat(text)
+
+
+func _find_chat_actor(nick: String) -> Node:
+	var wanted := nick.strip_edges().to_lower()
+	if wanted.is_empty():
+		return null
+	if player != null and is_instance_valid(player) \
+			and wanted == NetworkManager.nick.strip_edges().to_lower():
+		return player
+	if world_root == null:
+		return null
+	for child in world_root.get_children():
+		if child is RemotePlayer:
+			var remote := child as RemotePlayer
+			if remote.get_nickname().strip_edges().to_lower() == wanted:
+				return remote
+	return null
 
 # ---------------------------------------------------------------- Discord
 

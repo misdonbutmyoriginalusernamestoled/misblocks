@@ -13,9 +13,11 @@ class_name RemotePlayer
 # setup() только сохраняет данные, а применяются они в _ready.
 
 const AvatarRigScript = preload("res://AvatarRig.gd")
+const ChatBubbleScript = preload("res://ChatBubble.gd")
 
 var rig: AvatarRig = null
 var nick_label: Label3D
+var chat_bubble = null
 var body_color := Color(0.3, 0.6, 1.0)
 
 var _peer_id := -1
@@ -168,6 +170,21 @@ func _build_nick_label():
 	# Ник видно сквозь стены — так проще понимать, кто где находится
 	nick_label.no_depth_test = true
 	add_child(nick_label)
+
+	chat_bubble = ChatBubbleScript.new()
+	chat_bubble.name = "ChatBubble"
+	chat_bubble.setup(top + 0.55)
+	add_child(chat_bubble)
+
+
+func get_nickname() -> String:
+	return _nick
+
+
+func show_chat(text: String) -> void:
+	if chat_bubble == null:
+		return
+	chat_bubble.say(text)
 
 
 func set_body_color(color: Color):
