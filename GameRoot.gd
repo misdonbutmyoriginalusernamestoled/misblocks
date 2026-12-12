@@ -55,6 +55,7 @@ var active_scripts: Array = []    # последний список скрипт
 var _world_blocks := {}           # id блока -> MeshInstance3D (для apperance)
 # Сущности Model/Group/Light в игровом мире (копии из проекта редактора)
 var _world_entities: Array = []
+var _world_lighting: Dictionary = {}
 # Ноды реальных источников света в игре: entity_id -> Light3D
 var _world_lights := {}
 # Ноды компонентов объектов в игре: entity_id -> SoundNode/TextLabelNode/ClickDetectorNode
@@ -388,6 +389,7 @@ func _apply_world_lighting(data: Dictionary) -> void:
 		return
 	if not data.has("time"):
 		return
+	_world_lighting = data.duplicate(true)
 	var h := clampf(float(data.get("time", 12.0)), 0.0, 24.0)
 	var dc = get_node_or_null("DayCycle")
 	if dc != null and dc.has_method("set_hour"):
@@ -930,6 +932,7 @@ func _on_world_file_selected(path: String):
 				"blocks": WorldBuilder.collect_blocks_from_nodes(world_root),
 				"scripts": active_scripts,
 				"entities": _world_entities,
+				"lighting": _world_lighting,
 				"keep_players": true
 			})
 		if hud:
@@ -1470,7 +1473,8 @@ func _on_hello(sender: int, data: Dictionary):
 	var snapshot := {
 		"blocks": WorldBuilder.collect_blocks_from_nodes(world_root),
 		"scripts": active_scripts,
-		"entities": _world_entities
+		"entities": _world_entities,
+		"lighting": _world_lighting
 	}
 	if protocol >= 2:
 		_send_world_chunks(sender, snapshot)
@@ -1593,6 +1597,7 @@ func _on_world_snapshot(data: Dictionary):
 	# SoundNode/TextLabelNode вообще не создаются.
 	_world_entities = entities
 	_start_scripts(data.get("scripts", []))
+	_apply_world_lighting(data.get("lighting", {}))
 	_build_components()
 	print("🌍 World snapshot received: ", count, " blocks, ", active_scripts.size(), " scripts")
 	if client_mode:
@@ -1616,6 +1621,7 @@ func _on_world_reload(data: Dictionary):
 	var count = WorldBuilder.build_world_from_data(world_root, blocks).size()
 	_world_entities = entities
 	_start_scripts(data.get("scripts", []))
+	_apply_world_lighting(data.get("lighting", {}))
 	_build_components()
 	_respawn_player()
 	if hud:
@@ -1985,7 +1991,7 @@ func _on_block_state(data: Dictionary) -> void:
 func _apply_block_state(delta: float) -> void:
 	if _net_block_targets.is_empty():
 		return
-	var weight := clampf(delta * 24.0, 0.25, 1.0)
+	var weight := clampf(delta * 16.0, 0.18, 1.0)
 	var now := Time.get_ticks_msec()
 	var finished: Array = []
 	for key in _net_block_targets.keys():
@@ -2001,8 +2007,8 @@ func _apply_block_state(delta: float) -> void:
 			velocity = Vector3(float(vraw[0]), float(vraw[1]), float(vraw[2]))
 		# Extrapolate the last host snapshot a little so a fast train does not
 		# visibly trail one network tick behind.
-		var age := clampf(float(now - int(info.get("at", now))) / 1000.0, 0.0, 0.12)
-		if velocity.length_squared() > 0.0001:
+		var age := clampf(float(now - int(info.get("at", now))) / 1000.0, 0.0, 0.08)
+		if velocity.length_squared() > 0.0001 and age < 0.25:
 			target.origin += velocity * age
 		var is_body := bool(info.get("body", false))
 		var body = null
@@ -2017,8 +2023,6 @@ func _apply_block_state(delta: float) -> void:
 			if not (body as RigidBody3D).freeze:
 				(body as RigidBody3D).freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
 				(body as RigidBody3D).freeze = true
-		# Хост перестал присылать обновления (остановился): фиксируем
-		# последнюю позу и гасим скорость, иначе тело уедет по инерции.
 		if now - int(info.get("at", now)) > 700:
 			if body is RigidBody3D:
 				(body as Node3D).global_transform = target
@@ -2027,16 +2031,9 @@ func _apply_block_state(delta: float) -> void:
 			continue
 		if is_body and body is RigidBody3D:
 			var current: Transform3D = (body as Node3D).global_transform
-			if (body as RigidBody3D).freeze and not NetworkManager.is_host:
-				# Frozen guest body: the target already includes velocity
-				# extrapolation, so follow it directly instead of lerping and
-				# creating a visible catch-up stutter.
-				(body as Node3D).global_transform = target
-			elif current.origin.distance_squared_to(target.origin) < 0.0004:
+			if current.origin.distance_squared_to(target.origin) < 0.0004:
 				(body as Node3D).global_transform = target
 			else:
-				# Slerp только по повороту: Transform3D.interpolate_with на
-				# масштабированных телах иногда даёт зеркальную основу.
 				var cur_basis := current.basis.orthonormalized()
 				var target_basis := target.basis.orthonormalized()
 				var new_basis := cur_basis.slerp(target_basis, weight)
@@ -2055,7 +2052,6 @@ func _apply_block_state(delta: float) -> void:
 			node.global_transform = cur.interpolate_with(target, weight)
 	for key in finished:
 		_net_block_targets.erase(key)
-
 # ---------------------------------------------------------------- helpers
 
 func _get_player_info(peer_id: int) -> Dictionary:
@@ -2306,6 +2302,26 @@ func mislua_get_block_node(block_id: String):
 func mislua_get_block_meta(block_id: String) -> Dictionary:
 	var block = mislua_get_block_node(block_id)
 	return WorldBuilder.block_to_data(block) if block != null else {}
+
+
+func mislua_block_changed(block_id: String) -> Callable:
+	# MisLua changes transparency/color on a copied property dictionary and
+	# repaints the material. Write the new values back onto the node so the
+	# block properties sync can send them to guests.
+	var block = mislua_get_block_node(block_id)
+	if block == null or not is_instance_valid(block):
+		return Callable()
+	return Callable(self, "_refresh_game_block_material_meta").bind(block)
+
+
+func _refresh_game_block_material_meta(block) -> void:
+	if not (block is MeshInstance3D) or not is_instance_valid(block):
+		return
+	var mat = block.get_surface_override_material(0)
+	if mat is BaseMaterial3D:
+		var color := (mat as BaseMaterial3D).albedo_color
+		block.set_meta("color", "#" + color.to_html(false))
+		block.set_meta("transparency", clampf(1.0 - color.a, 0.0, 1.0))
 
 # ---------------------------------------------------------------- свет в игре
 
