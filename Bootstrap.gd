@@ -15,6 +15,7 @@ const SettingsScript = preload("res://Settings.gd")
 # (custom_features="client") или аргументом --client.
 
 func _ready() -> void:
+	_apply_montserrat()
 	_flatten_default_buttons()
 	# Второй экземпляр клиента только передаёт ссылку Play! уже запущенному
 	# и выходит. Ему незачем строить окно и менять сцену. Но если передать
@@ -38,6 +39,19 @@ func _on_forward_failed() -> void:
 # ConfirmationDialog) и редко используемые кнопки берут стиль из темы Godot
 # по умолчанию — у него углы скруглены. Правим только радиус, не трогая
 # отступы и цвета, чтобы вёрстка нигде не поехала.
+func _apply_montserrat() -> void:
+	# One font for the whole game and editor. The file is also set in
+	# project.godot, but applying it to the runtime default theme covers
+	# controls created before the project theme is resolved.
+	var font = load("res://fonts/Montserrat-Regular.ttf")
+	if font == null:
+		return
+	ThemeDB.fallback_font = font
+	var theme := ThemeDB.get_default_theme()
+	if theme != null:
+		theme.default_font = font
+
+
 func _flatten_default_buttons() -> void:
 	var theme := ThemeDB.get_default_theme()
 	if theme == null:

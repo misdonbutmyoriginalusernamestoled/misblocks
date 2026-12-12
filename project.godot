@@ -52,6 +52,10 @@ window/subwindows/embed_subwindows=true
 
 project/assembly_name="MisBlocks"
 
+[gui]
+
+theme/custom_font="res://fonts/Montserrat-Regular.ttf"
+
 [rendering]
 
 textures/canvas_textures/default_texture_repeat=2

@@ -236,31 +236,25 @@ func _make_login_panel() -> VBoxContainer:
 	var box := UiKit.make_box(8)
 	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 
-	var caption := UiKit.make_label("Sign in to MisBlocks", 14, Color(0.85, 0.92, 0.85))
+	var caption := UiKit.make_label("Sign in on the website", 14, Color(0.85, 0.92, 0.85))
 	caption.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	box.add_child(caption)
 
-	var hint := UiKit.make_label("Use the same account as on misblocks.ru.", 11)
+	var hint := UiKit.make_label(
+			"Open misblocks.ru, sign in there, then press Play! on any game. "
+			+ "The client opens already signed in.", 11)
 	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	box.add_child(hint)
 
-	box.add_child(UiKit.make_label("Username", 11))
-	_login_name = UiKit.make_edit("Username")
-	_login_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	box.add_child(_login_name)
+	var open_site := UiKit.make_button("Open misblocks.ru", 34)
+	open_site.pressed.connect(func() -> void:
+		var url := str(session.site_url) if session != null else "https://misblocks.ru"
+		OS.shell_open(url))
+	box.add_child(open_site)
 
-	box.add_child(UiKit.make_label("Password", 11))
-	_login_pass = UiKit.make_edit("Password", true)
-	_login_pass.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_login_pass.text_submitted.connect(func(_text: String) -> void: _try_login())
-	box.add_child(_login_pass)
-
-	_login_button = UiKit.make_button("Log In", 32)
-	_login_button.pressed.connect(_try_login)
-	box.add_child(_login_button)
-
-	_login_status = UiKit.make_label("", 11, Color(0.9, 0.6, 0.5))
+	_login_status = UiKit.make_label(
+			"Waiting for a Play! launch from the site…", 11, Color(0.75, 0.78, 0.75))
 	_login_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_login_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	box.add_child(_login_status)
@@ -740,7 +734,7 @@ func _require_sign_in() -> void:
 		_login_panel.visible = true
 	if _login_button != null:
 		_login_button.disabled = false
-	_set_status("Sign in to play", "Use your MisBlocks account to search and launch games.")
+	_set_status("Sign in on misblocks.ru", "Sign in on the site, then press Play! on a game to launch it here.")
 	if _detail != null:
 		_detail.add_theme_color_override("font_color", Color(0.62, 0.72, 0.64))
 	print("🎮 Client: no account session — sign-in required")

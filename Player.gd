@@ -200,7 +200,9 @@ var _seat_local := Vector3.ZERO
 func _ready():
 	add_to_group("mb_players")
 	collision_layer = 2
-	collision_mask = 1             # только блоки/земля мира
+	collision_mask = 1
+	safe_margin = 0.03
+	floor_snap_length = 0.25             # только блоки/земля мира
 	_spawn_position = global_position
 	_build_rig()
 	_build_chat_bubble()
@@ -1226,6 +1228,9 @@ var _speed01 := 0.0        # сглаженная доля скорости (д�
 # Поднялись на ступеньку в этом кадре: тело на мгновение оказывается в
 # воздухе, и без этого флага проигрывалась анимация падения.
 var _stepped_up := false
+var _wants_move := false
+var _unstick_timer := 0.0
+var _unstick_anchor := Vector3.ZERO
 # Высота, с которой началось падение (для порога анимации).
 # -1e9 — «замер не идёт»: игрок на земле.
 var _fall_start_y := -1e9
@@ -1357,6 +1362,7 @@ func _physics_process(delta):
 			velocity.y = JUMP_VELOCITY
 
 		var input_dir := Vector2.ZERO
+		_wants_move = false
 		if touch_move.length() > 0.01:
 			input_dir = touch_move
 		else:
@@ -1370,6 +1376,7 @@ func _physics_process(delta):
 				input_dir.x += 1.0
 		if input_dir.length() > 0.0:
 			input_dir = input_dir.normalized()
+		_wants_move = input_enabled and input_dir.length() > 0.01
 
 		var view_yaw := body_yaw + orbit_yaw
 		var cam_basis := Basis(Vector3.UP, view_yaw)
@@ -1402,6 +1409,7 @@ func _physics_process(delta):
 		collision_mask = prev_collide
 	_push_rigid_bodies()
 	_try_step_up()
+	_update_unstick(delta)
 	_update_animation(delta, max_speed)
 	_update_camera(delta)
 	_update_rig_visibility()
@@ -1539,6 +1547,28 @@ func _try_step_up() -> void:
 # Учитываем смещение CollisionShape3D: у капсулы он стоит не в начале
 # координат тела, а на середине роста. Без этого щуп уходил ниже ступеньки
 # и подъём не срабатывал.
+func _update_unstick(delta: float) -> void:
+	# CharacterBody can wedge itself between two convex/trimesh shapes. If the
+	# player is pressing movement but the body has not moved for a second,
+	# give a small upward nudge so they pop out instead of staying stuck.
+	if is_sitting() or flying or noclip or not _wants_move or not is_on_floor():
+		_unstick_timer = 0.0
+		_unstick_anchor = global_position
+		return
+	var moved := Vector2(global_position.x - _unstick_anchor.x,
+			global_position.z - _unstick_anchor.z).length()
+	if moved > 0.04:
+		_unstick_timer = 0.0
+		_unstick_anchor = global_position
+		return
+	_unstick_timer += delta
+	if _unstick_timer >= 1.0:
+		_unstick_timer = 0.0
+		_unstick_anchor = global_position
+		global_position.y += 0.22
+		velocity.y = 5.0
+
+
 func _collision_bottom() -> float:
 	for child in get_children():
 		if not (child is CollisionShape3D):

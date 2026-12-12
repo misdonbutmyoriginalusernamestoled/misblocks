@@ -97,7 +97,8 @@ var net_send_interval := 0.04     # 25 Гц - отправка позиции к
 # Синхронизация движущихся блоков (поезда, платформы, серверные скрипты).
 # Хост сравнивает трансформы с прошлым тиком и рассылает только изменения;
 # гости плавно подтягивают блоки к последней присланной позе.
-const NET_BLOCK_INTERVAL := 0.04
+const NET_BLOCK_INTERVAL := 0.033
+const BLOCK_INTERP_DELAY_MS := 70
 var net_block_timer := 0.0
 const NET_ENTITY_INTERVAL := 0.4
 var _net_entity_timer := 0.0
@@ -1790,10 +1791,11 @@ func _broadcast_block_state(delta: float) -> void:
 			if key0.is_empty() or seen0.has(key0):
 				continue
 			seen0[key0] = true
-			_net_block_cache[key0] = {"t": entry0.get("t"), "v": entry0.get("v")}
+			_net_block_cache[key0] = {"t": entry0.get("t"), "v": entry0.get("v"), "sent": 0, "changed": 0}
 		return
 	var items: Array = []
 	var seen := {}
+	var now_ms := Time.get_ticks_msec()
 	for raw_id in _world_blocks:
 		var block = _world_blocks[raw_id]
 		if not (block is Node3D) or not is_instance_valid(block):
@@ -1805,12 +1807,24 @@ func _broadcast_block_state(delta: float) -> void:
 		seen[key] = true
 		var xf: Transform3D = entry.get("t")
 		var old = _net_block_cache.get(key, null)
+		var unchanged := false
 		if old is Dictionary:
 			var old_xf: Transform3D = old.get("t", xf)
-			if old_xf.is_equal_approx(xf):
+			unchanged = old_xf.is_equal_approx(xf)
+		if unchanged:
+			# After a vehicle stops it stops changing, so keep sending a few
+			# heartbeats with zero velocity; otherwise the guest keeps
+			# extrapolating the last speed and then jumps.
+			var is_body := str(entry.get("kind", "block")) == "body"
+			var changed_at := int((old as Dictionary).get("changed", 0))
+			var sent_at := int((old as Dictionary).get("sent", 0))
+			if not is_body or changed_at <= 0 or now_ms - changed_at > 1500 or now_ms - sent_at < 250:
 				continue
 		var velocity: Vector3 = entry.get("v", Vector3.ZERO)
-		_net_block_cache[key] = {"t": xf, "v": velocity}
+		_net_block_cache[key] = {
+			"t": xf, "v": velocity, "sent": now_ms,
+			"changed": now_ms if not unchanged else int((old as Dictionary).get("changed", now_ms)),
+		}
 		items.append({
 			"id": str(raw_id),
 			"k": str(entry.get("kind", "block")),
@@ -1981,18 +1995,26 @@ func _on_block_state(data: Dictionary) -> void:
 		var velocity := Vector3.ZERO
 		if values is Array and values.size() >= 3:
 			velocity = Vector3(float(values[0]), float(values[1]), float(values[2]))
-		_net_block_targets[key] = {
+		var prev = _net_block_targets.get(key, {})
+		var entry := {
 			"t": xf,
 			"v": velocity,
 			"body": str(item.get("k", "block")) == "body",
 			"at": Time.get_ticks_msec(),
 		}
+		if prev is Dictionary and prev.get("t") is Transform3D:
+			entry["prev_t"] = prev.get("t")
+			entry["prev_at"] = int(prev.get("at", 0))
+		_net_block_targets[key] = entry
 
 func _apply_block_state(delta: float) -> void:
 	if _net_block_targets.is_empty():
 		return
-	var weight := clampf(delta * 16.0, 0.18, 1.0)
 	var now := Time.get_ticks_msec()
+	# Render moving objects slightly in the past and interpolate between the
+	# last two host snapshots. This removes the stutter that chasing the newest
+	# snapshot produced on a fast train.
+	var render_now := now - int(BLOCK_INTERP_DELAY_MS)
 	var finished: Array = []
 	for key in _net_block_targets.keys():
 		var block = _world_blocks.get(key, null)
@@ -2000,16 +2022,22 @@ func _apply_block_state(delta: float) -> void:
 			finished.append(key)
 			continue
 		var info: Dictionary = _net_block_targets[key]
-		var target: Transform3D = info.get("t", (block as Node3D).global_transform)
-		var velocity := Vector3.ZERO
-		var vraw = info.get("v", [])
-		if vraw is Array and vraw.size() >= 3:
-			velocity = Vector3(float(vraw[0]), float(vraw[1]), float(vraw[2]))
-		# Extrapolate the last host snapshot a little so a fast train does not
-		# visibly trail one network tick behind.
-		var age := clampf(float(now - int(info.get("at", now))) / 1000.0, 0.0, 0.08)
-		if velocity.length_squared() > 0.0001 and age < 0.25:
-			target.origin += velocity * age
+		var latest: Transform3D = info.get("t", (block as Node3D).global_transform)
+		var at := int(info.get("at", now))
+		var target := latest
+		var prev_t = info.get("prev_t", null)
+		var prev_at := int(info.get("prev_at", 0))
+		if prev_t is Transform3D and prev_at > 0 and at > prev_at:
+			var a := clampf(float(render_now - prev_at) / float(at - prev_at), 0.0, 1.0)
+			target = (prev_t as Transform3D).interpolate_with(latest, a)
+		if render_now > at:
+			var velocity := Vector3.ZERO
+			var vraw = info.get("v", [])
+			if vraw is Array and vraw.size() >= 3:
+				velocity = Vector3(float(vraw[0]), float(vraw[1]), float(vraw[2]))
+			var late := clampf(float(render_now - at) / 1000.0, 0.0, 0.08)
+			if velocity.length_squared() > 0.0001:
+				target.origin += velocity * late
 		var is_body := bool(info.get("body", false))
 		var body = null
 		if block.has_meta("physics_body"):
@@ -2017,39 +2045,23 @@ func _apply_block_state(delta: float) -> void:
 			if not (body is RigidBody3D) or not is_instance_valid(body):
 				body = null
 		# Guests never own PhysicsMove or network-driven bodies. Freezing them
-		# kinematically stops local gravity/collisions from fighting the host
-		# snapshots (jerky train, doors that never close, riders drifting back).
+		# kinematically stops local gravity/collisions from fighting host data.
 		if body is RigidBody3D and not NetworkManager.is_host:
 			if not (body as RigidBody3D).freeze:
 				(body as RigidBody3D).freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
 				(body as RigidBody3D).freeze = true
-		if now - int(info.get("at", now)) > 700:
+		if now - at > 1000:
 			if body is RigidBody3D:
-				(body as Node3D).global_transform = target
+				(body as Node3D).global_transform = latest
 				(body as RigidBody3D).linear_velocity = Vector3.ZERO
 			finished.append(key)
 			continue
 		if is_body and body is RigidBody3D:
-			var current: Transform3D = (body as Node3D).global_transform
-			if current.origin.distance_squared_to(target.origin) < 0.0004:
-				(body as Node3D).global_transform = target
-			else:
-				var cur_basis := current.basis.orthonormalized()
-				var target_basis := target.basis.orthonormalized()
-				var new_basis := cur_basis.slerp(target_basis, weight)
-				(body as Node3D).global_transform = Transform3D(
-						new_basis.scaled(current.basis.get_scale()),
-						current.origin.lerp(target.origin, weight))
+			(body as Node3D).global_transform = target
 			(body as RigidBody3D).linear_velocity = info.get("v", Vector3.ZERO)
 			(body as RigidBody3D).sleeping = false
-			continue
-		var node := block as Node3D
-		var cur := node.global_transform
-		if cur.origin.distance_squared_to(target.origin) < 0.0004:
-			node.global_transform = target
-			finished.append(key)
 		else:
-			node.global_transform = cur.interpolate_with(target, weight)
+			(block as Node3D).global_transform = target
 	for key in finished:
 		_net_block_targets.erase(key)
 # ---------------------------------------------------------------- helpers

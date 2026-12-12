@@ -25,9 +25,11 @@ func setup(top_height: float) -> void:
 	background.no_depth_test = true
 	background.modulate = Color(0.04, 0.05, 0.07, 0.9)
 	background.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	background.render_priority = 0
 	add_child(background)
 
 	label = Label3D.new()
+	label.font = load("res://fonts/Montserrat-Regular.ttf")
 	label.font_size = 44
 	label.pixel_size = PIXEL_SIZE
 	label.width = 420
@@ -39,7 +41,8 @@ func setup(top_height: float) -> void:
 	label.outline_size = 9
 	label.outline_modulate = Color(0, 0, 0, 0.85)
 	label.modulate = Color(1, 1, 1, 1)
-	label.position = Vector3(0, 0, 0.012)
+	label.position = Vector3(0, 0, 0.05)
+	label.render_priority = 2
 	add_child(label)
 
 func say(text: String) -> void:
@@ -64,7 +67,7 @@ func say(text: String) -> void:
 	background.scale = Vector3(width_world / texture_world, height_world / texture_world, 1.0)
 	# Anchor the bubble by its bottom edge so it grows upward from the head.
 	background.position = Vector3(0, height_world * 0.5, 0)
-	label.position = Vector3(0, height_world * 0.5, 0.012)
+	label.position = Vector3(0, height_world * 0.5, 0.05)
 
 	_time_left = HOLD_SEC
 	_fading = false

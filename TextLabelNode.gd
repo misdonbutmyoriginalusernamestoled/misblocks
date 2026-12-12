@@ -226,18 +226,22 @@ func _build_font(fam: String, bold: bool) -> void:
 		return
 	_font_cache_key = key
 
-	var base := SystemFont.new()
+	var base: Font = SystemFont.new()
 	match fam:
 		"mono":
-			base.font_names = PackedStringArray(["JetBrains Mono", "Consolas", "Courier New", "monospace"])
+			(base as SystemFont).font_names = PackedStringArray(["JetBrains Mono", "Consolas", "Courier New", "monospace"])
 		"serif":
-			base.font_names = PackedStringArray(["Georgia", "Times New Roman", "serif"])
+			(base as SystemFont).font_names = PackedStringArray(["Georgia", "Times New Roman", "serif"])
 		"hand":
-			base.font_names = PackedStringArray(["Comic Sans MS", "Segoe Script", "cursive"])
+			(base as SystemFont).font_names = PackedStringArray(["Comic Sans MS", "Segoe Script", "cursive"])
 		"arial", "ariel":
-			base.font_names = PackedStringArray(["Arial", "Helvetica", "Liberation Sans", "sans-serif"])
+			(base as SystemFont).font_names = PackedStringArray(["Arial", "Helvetica", "Liberation Sans", "sans-serif"])
 		_:
-			base.font_names = PackedStringArray(["Segoe UI", "Arial", "Helvetica", "sans-serif"])
+			var mont := load("res://fonts/Montserrat-Regular.ttf")
+			if mont != null:
+				base = mont
+			else:
+				(base as SystemFont).font_names = PackedStringArray(["Segoe UI", "Arial", "Helvetica", "sans-serif"])
 
 	if bold:
 		var fv := FontVariation.new()
