@@ -32,7 +32,7 @@ static var pending_world_blocks: Array = []
 #
 # Версию поднимать, если меняется логика материалов/геометрии скульптур:
 # старые файлы тогда просто перестают находиться.
-const SCULPT_CACHE_VERSION := 2
+const SCULPT_CACHE_VERSION := 3
 static var _sculpture_mesh_cache: Dictionary = {}
 
 static func sculpture_cache_path(ops: Array, use_single: bool, center: Vector3) -> String:

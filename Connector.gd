@@ -760,6 +760,11 @@ func _refresh_tool_handles(selected_id: String) -> void:
 		rotate_tool._create_rotate_rings_for_center(center, half, anchor)
 
 func _explorer_selection_ids_for_blocks(ids: Array) -> Array:
+	# Whole Model is off: keep the exact block rows the user selected. The
+	# old code collapsed any selection covering a whole model into "E:<model>"
+	# and Explorer then highlighted the model instead of the two chosen parts.
+	if not select_whole_model:
+		return ids.duplicate()
 	var roots: Array = []
 	var plain: Array = []
 	if game_main == null:

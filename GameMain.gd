@@ -450,15 +450,14 @@ func _build_sculpture_csg(ops: Array, with_materials: bool = false) -> CSGCombin
 # форма куска в подпись не входят — они влияют только на геометрию.
 func _sculpture_material_signature(op: Dictionary) -> String:
 	var bm: Dictionary = op.get("block", {}) as Dictionary
-	var sc = bm.get("world_scale", {})
-	var sx := float(sc.get("x", bm.get("size_x", 1.0))) if typeof(sc) == TYPE_DICTIONARY else float(bm.get("size_x", 1.0))
-	var sy := float(sc.get("y", bm.get("size_y", 1.0))) if typeof(sc) == TYPE_DICTIONARY else float(bm.get("size_y", 1.0))
-	var sz := float(sc.get("z", bm.get("size_z", 1.0))) if typeof(sc) == TYPE_DICTIONARY else float(bm.get("size_z", 1.0))
-	return "%s|%s|%.4f|%.3f,%.3f,%.3f" % [
+	# Baked CSG meshes use local vertex coordinates in world units and the
+	# sculpture block itself is forced to scale 1, so the material no longer
+	# depends on the original block size. Keeping size here made identical
+	# materials split into separate surfaces for no visual reason.
+	return "%s|%s|%.4f" % [
 		str(bm.get("material", "Plastic")),
 		str(bm.get("color", "#FFFFFF")),
 		float(bm.get("transparency", 0.0)),
-		sx, sy, sz
 	]
 
 func _sculpture_op_material(op: Dictionary) -> Material:
@@ -471,8 +470,12 @@ func _sculpture_op_material(op: Dictionary) -> Material:
 		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	mat.cull_mode = BaseMaterial3D.CULL_BACK
 	var mat_name := str(bm.get("material", "Plastic"))
-	var sc := Vector3(float(bm.get("world_scale", {}).get("x", bm.get("size_x", 1.0))), float(bm.get("world_scale", {}).get("y", bm.get("size_y", 1.0))), float(bm.get("world_scale", {}).get("z", bm.get("size_z", 1.0))))
-	return Materials.apply(mat, mat_name, sc)
+	# The baked sculpture mesh already stores vertices in world units, and the
+	# final block is scale 1. Passing the original block size here multiplied
+	# the triplanar projection twice (e.g. a 10x10 wall got a 10x finer
+	# texture). ONE keeps one texture tile per world unit, like the source
+	# blocks.
+	return Materials.apply(mat, mat_name, Vector3.ONE)
 
 func _sculpture_arrays_to_local(arrays: Array, center: Vector3) -> Array:
 	var out := arrays.duplicate()
@@ -703,8 +706,11 @@ func _rebuild_sculpture_geometry(block, metadata: Dictionary, serial: int = -1) 
 		return false
 	var target_pos := Vector3(float(metadata.get("x", block.position.x)), float(metadata.get("y", block.position.y)), float(metadata.get("z", block.position.z)))
 	var target_rot := Vector3(deg_to_rad(float(metadata.get("rot_x", 0.0))), deg_to_rad(float(metadata.get("rot_y", 0.0))), deg_to_rad(float(metadata.get("rot_z", 0.0))))
-	var target_scale := Vector3(float(metadata.get("size_x", block.scale.x)), float(metadata.get("size_y", block.scale.y)), float(metadata.get("size_z", block.scale.z)))
-	var target_basis := Basis.from_euler(target_rot).scaled(target_scale)
+	# Sculpture ops store position, rotation and size separately. The origin
+	# basis below is rotation only; comparing it with a basis that includes
+	# block scale made the first Union on a scaled wall (10x10x1) "rebase" all
+	# operands by that scale, which moved the hole far below its real spot.
+	var target_rot_basis := Basis.from_euler(target_rot)
 	var has_origin := metadata.has("sculpt_origin_x") and metadata.has("sculpt_origin_y") and metadata.has("sculpt_origin_z")
 	var old_origin := Vector3(float(metadata.get("sculpt_origin_x", target_pos.x)), float(metadata.get("sculpt_origin_y", target_pos.y)), float(metadata.get("sculpt_origin_z", target_pos.z)))
 	var old_basis := Basis.IDENTITY
@@ -712,10 +718,10 @@ func _rebuild_sculpture_geometry(block, metadata: Dictionary, serial: int = -1) 
 		var a: Array = metadata.get("sculpt_origin_basis")
 		old_basis = Basis(Vector3(float(a[0]),float(a[1]),float(a[2])), Vector3(float(a[3]),float(a[4]),float(a[5])), Vector3(float(a[6]),float(a[7]),float(a[8])))
 	elif has_origin:
-		old_basis = target_basis
-	var origin_changed := (not has_origin) or old_origin.distance_to(target_pos) > 0.0001 or not old_basis.is_equal_approx(target_basis)
+		old_basis = target_rot_basis
+	var origin_changed := (not has_origin) or old_origin.distance_to(target_pos) > 0.0001 or not old_basis.is_equal_approx(target_rot_basis)
 	if has_origin and origin_changed:
-		ops = _sculpture_rebase_ops(ops, old_origin, target_pos, old_basis, target_basis)
+		ops = _sculpture_rebase_ops(ops, old_origin, target_pos, old_basis, target_rot_basis)
 	if not has_origin:
 		metadata["sculpt_origin_x"] = target_pos.x
 		metadata["sculpt_origin_y"] = target_pos.y
