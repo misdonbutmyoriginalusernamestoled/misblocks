@@ -280,7 +280,7 @@ func _physics_process(_delta: float) -> void:
 			follow_align = true
 	var force := float(entity.get("Force", 50.0))
 	var speed := maxf(0.0, float(entity.get("Speed", 10.0)))
-	var keep_upright := bool(entity.get("KeepUpright", false)) \
+	var keep_upright := bool(entity.get("KeepUpright", true)) \
 			or bool(entity.get("FollowRails", false)) \
 			or bool(entity.get("AlignToDirection", false))
 	if not keep_upright and _gm != null and _gm.has_method("get_entity"):
@@ -325,12 +325,14 @@ func _physics_process(_delta: float) -> void:
 				# подбрасывают состав вверх.
 				if not body3d.has_meta("train_stable"):
 					var mat := PhysicsMaterial.new()
-					mat.friction = 1.0
+					# Низкое трение: передняя часть скользит по стыкам пола,
+					# а не упирается в них и не переворачивает состав.
+					mat.friction = 0.08
 					mat.bounce = 0.0
-					mat.rough = true
+					mat.rough = false
 					mat.absorbent = true
 					body3d.physics_material_override = mat
-					body3d.linear_damp = maxf(body3d.linear_damp, 0.35)
+					body3d.linear_damp = maxf(body3d.linear_damp, 0.2)
 					body3d.set_meta("train_stable", true)
 			# Метка «этим телом управляет PhysicsMove». Игрок не толкает
 			# такой транспорт (см. Player._push_rigid_bodies), иначе состав
@@ -394,7 +396,7 @@ func _physics_process(_delta: float) -> void:
 			if keep_upright:
 				var vy: float = body3d.linear_velocity.y
 				if vy > 0.01:
-					body3d.linear_velocity.y = vy * 0.15
+					body3d.linear_velocity.y = vy * 0.25
 
 # Текущая скорость сборки вдоль направления тяги (со знаком: минус — едет
 # назад). Скрипты используют это как `physicsmove.speed`.
