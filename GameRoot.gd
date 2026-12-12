@@ -98,7 +98,7 @@ var net_send_interval := 0.04     # 25 Гц - отправка позиции к
 # Хост сравнивает трансформы с прошлым тиком и рассылает только изменения;
 # гости плавно подтягивают блоки к последней присланной позе.
 const NET_BLOCK_INTERVAL := 0.033
-const BLOCK_INTERP_DELAY_MS := 70
+const BLOCK_INTERP_DELAY_MS := 90
 var net_block_timer := 0.0
 const NET_ENTITY_INTERVAL := 0.4
 var _net_entity_timer := 0.0
@@ -1995,26 +1995,30 @@ func _on_block_state(data: Dictionary) -> void:
 		var velocity := Vector3.ZERO
 		if values is Array and values.size() >= 3:
 			velocity = Vector3(float(values[0]), float(values[1]), float(values[2]))
+		var now := Time.get_ticks_msec()
 		var prev = _net_block_targets.get(key, {})
-		var entry := {
+		var hist: Array = []
+		if prev is Dictionary and prev.get("hist") is Array:
+			hist = (prev.get("hist") as Array).duplicate()
+		hist.append({"t": xf, "at": now})
+		while hist.size() > 5:
+			hist.pop_front()
+		_net_block_targets[key] = {
 			"t": xf,
 			"v": velocity,
 			"body": str(item.get("k", "block")) == "body",
-			"at": Time.get_ticks_msec(),
+			"at": now,
+			"hist": hist,
 		}
-		if prev is Dictionary and prev.get("t") is Transform3D:
-			entry["prev_t"] = prev.get("t")
-			entry["prev_at"] = int(prev.get("at", 0))
-		_net_block_targets[key] = entry
 
 func _apply_block_state(delta: float) -> void:
 	if _net_block_targets.is_empty():
 		return
 	var now := Time.get_ticks_msec()
-	# Render moving objects slightly in the past and interpolate between the
-	# last two host snapshots. This removes the stutter that chasing the newest
-	# snapshot produced on a fast train.
-	var render_now := now - int(BLOCK_INTERP_DELAY_MS)
+	# Render moving objects a little in the past and interpolate through a
+	# short snapshot history. This is a real jitter buffer: packets can arrive
+	# in bursts and the visible train still moves continuously.
+	var render_now := now - BLOCK_INTERP_DELAY_MS
 	var finished: Array = []
 	for key in _net_block_targets.keys():
 		var block = _world_blocks.get(key, null)
@@ -2025,19 +2029,32 @@ func _apply_block_state(delta: float) -> void:
 		var latest: Transform3D = info.get("t", (block as Node3D).global_transform)
 		var at := int(info.get("at", now))
 		var target := latest
-		var prev_t = info.get("prev_t", null)
-		var prev_at := int(info.get("prev_at", 0))
-		if prev_t is Transform3D and prev_at > 0 and at > prev_at:
-			var a := clampf(float(render_now - prev_at) / float(at - prev_at), 0.0, 1.0)
-			target = (prev_t as Transform3D).interpolate_with(latest, a)
-		if render_now > at:
-			var velocity := Vector3.ZERO
-			var vraw = info.get("v", [])
-			if vraw is Array and vraw.size() >= 3:
-				velocity = Vector3(float(vraw[0]), float(vraw[1]), float(vraw[2]))
-			var late := clampf(float(render_now - at) / 1000.0, 0.0, 0.08)
-			if velocity.length_squared() > 0.0001:
-				target.origin += velocity * late
+		var hist = info.get("hist", [])
+		if hist is Array and hist.size() >= 2:
+			var h: Array = hist
+			var first: Dictionary = h[0]
+			var last: Dictionary = h[h.size() - 1]
+			if render_now <= int(first.get("at", 0)):
+				target = first.get("t", latest)
+			else:
+				for i in range(1, h.size()):
+					var a: Dictionary = h[i - 1]
+					var b: Dictionary = h[i]
+					var at_a := int(a.get("at", 0))
+					var at_b := int(b.get("at", at_a + 1))
+					if render_now <= at_b:
+						var alpha := clampf(float(render_now - at_a) / float(maxi(1, at_b - at_a)), 0.0, 1.0)
+						target = (a.get("t", latest) as Transform3D).interpolate_with(
+								b.get("t", latest) as Transform3D, alpha)
+						break
+				if render_now > int(last.get("at", 0)):
+					var velocity := Vector3.ZERO
+					var vraw = info.get("v", [])
+					if vraw is Array and vraw.size() >= 3:
+						velocity = Vector3(float(vraw[0]), float(vraw[1]), float(vraw[2]))
+					var late := clampf(float(render_now - int(last.get("at", 0))) / 1000.0, 0.0, 0.1)
+					if velocity.length_squared() > 0.0001:
+						target.origin += velocity * late
 		var is_body := bool(info.get("body", false))
 		var body = null
 		if block.has_meta("physics_body"):
@@ -2050,7 +2067,7 @@ func _apply_block_state(delta: float) -> void:
 			if not (body as RigidBody3D).freeze:
 				(body as RigidBody3D).freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
 				(body as RigidBody3D).freeze = true
-		if now - at > 1000:
+		if now - at > 1500:
 			if body is RigidBody3D:
 				(body as Node3D).global_transform = latest
 				(body as RigidBody3D).linear_velocity = Vector3.ZERO

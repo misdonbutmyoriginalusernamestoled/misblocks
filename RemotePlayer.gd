@@ -156,7 +156,7 @@ func _build_fallback_box():
 func _build_nick_label():
 	nick_label = Label3D.new()
 	nick_label.text = _nick
-	nick_label.font = load("res://fonts/Montserrat-Regular.ttf")
+	nick_label.font = load("res://fonts/Montserrat-Medium.tres")
 	nick_label.font_size = 64
 	nick_label.pixel_size = 0.006
 	# Ник над головой: высота берётся у рига, а не жёстко, иначе у моделей

@@ -54,7 +54,7 @@ project/assembly_name="MisBlocks"
 
 [gui]
 
-theme/custom_font="res://fonts/Montserrat-Regular.ttf"
+theme/custom_font="res://fonts/Montserrat-Medium.tres"
 
 [rendering]
 
