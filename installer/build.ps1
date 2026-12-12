@@ -15,6 +15,7 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
 & wix build (Join-Path $root 'Package.wxs') `
+  -arch x64 `
   -ext WixToolset.UI.wixext `
   -d PayloadDir=$payload `
   -o (Join-Path $out 'MisBlocksSetup.msi')
