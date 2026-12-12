@@ -50,6 +50,7 @@ func setup(peer_id: int, nickname: String, spawn_pos: Vector3, looks: Dictionary
 	name = "RemotePlayer_" + str(peer_id)
 
 func _ready():
+	add_to_group("mb_players")
 	_build_rig()
 	_build_nick_label()
 	position = _spawn_pos
@@ -231,6 +232,11 @@ var _on_ground := true
 var _grounded_time := 1.0      # сколько секунд подряд мы «на земле»
 # Сидит ли игрок (SeatBlock). Приходит по сети — иначе чужая модель стоит.
 var _sitting := false
+# Seat the remote player occupies: used to keep a rider glued to a moving
+# seat instead of lagging behind the train because of network interpolation.
+var _seat_id := ""
+var _seat_node: Node3D = null
+var _seat_local := Vector3.ZERO
 # Наклон взгляда (рад): по нему поворачивается голова чужой модели.
 var _look_pitch := 0.0
 # Предыдущая СЕТЕВАЯ позиция — для честного расчёта скорости ходьбы.
@@ -249,13 +255,24 @@ func set_target(new_pos: Vector3, rot_y: float, on_ground: bool = true):
 # Отдельный метод, чтобы старый вызов set_target(3 аргумента) продолжал
 # работать — он используется в нескольких местах.
 func set_full_state(new_pos: Vector3, rot_y: float, on_ground: bool,
-		sitting: bool, look_pitch: float, speed01: float = -1.0) -> void:
+		sitting: bool, look_pitch: float, speed01: float = -1.0,
+		seat_id: String = "", seat_local: Vector3 = Vector3.ZERO) -> void:
 	_target_pos = new_pos
 	_target_rot_y = rot_y
 	_on_ground = on_ground
 	_sitting = sitting
 	_look_pitch = look_pitch
 	_net_speed01 = speed01
+	_seat_id = seat_id
+	_seat_local = seat_local
+
+
+func set_seat_node(node: Node3D) -> void:
+	_seat_node = node
+
+
+func get_seat_id() -> String:
+	return _seat_id
 
 
 func _physics_process(delta):
@@ -270,7 +287,13 @@ func _physics_process(delta):
 	h_t = clampf(h_t, 0.0, MAX_SMOOTH_STEP)
 	v_t = clampf(v_t, 0.0, MAX_SMOOTH_STEP)
 	var to_target := _target_pos - position
-	if to_target.length() > 0.0005:
+	if _sitting and _seat_node != null and is_instance_valid(_seat_node):
+		# A rider is pinned to the actual seat transform, so a moving train does
+		# not leave the remote avatar behind between network updates.
+		position = _seat_node.global_transform * _seat_local
+		var seat_b := _seat_node.global_transform.basis
+		rotation.y = atan2(seat_b.z.x, seat_b.z.z)
+	elif to_target.length() > 0.0005:
 		position.x = lerpf(position.x, _target_pos.x, h_t)
 		position.z = lerpf(position.z, _target_pos.z, h_t)
 		position.y = lerpf(position.y, _target_pos.y, v_t)
@@ -279,7 +302,7 @@ func _physics_process(delta):
 	# Раньше rotation.y сглаживался внутри условия «позиция не совпала с
 	# целью»: когда игрок останавливался, поворот переставал обновляться, и
 	# тело «застывало» под старым углом, пока не начнётся движение.
-	rotation.y = lerp_angle(rotation.y, _target_rot_y, h_t)
+	rotation.y = lerp_angle(rotation.y, _target_rot_y, h_t) if not (_sitting and _seat_node != null and is_instance_valid(_seat_node)) else rotation.y
 	if rig == null:
 		return
 

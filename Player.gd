@@ -198,6 +198,7 @@ var _seat_local := Vector3.ZERO
 
 
 func _ready():
+	add_to_group("mb_players")
 	collision_layer = 2
 	collision_mask = 1             # только блоки/земля мира
 	_spawn_position = global_position
@@ -367,6 +368,16 @@ func is_sitting() -> bool:
 	return _seat_node != null
 
 
+func get_seat_id() -> String:
+	if _seat_node == null or not is_instance_valid(_seat_node):
+		return ""
+	return str(_seat_node.get_meta("id", ""))
+
+
+func get_seat_local() -> Vector3:
+	return _seat_local if _seat_node != null else Vector3.ZERO
+
+
 # Держит игрока на сиденье, которое может ДВИГАТЬСЯ.
 #
 # Раньше позиция посадки считалась один раз в sit_on() и дальше каждый кадр
@@ -436,7 +447,21 @@ func _try_auto_sit() -> void:
 	# Всё ещё стоим на том же сиденье — сначала надо сойти с него
 	if _cleared_seat != null and seat == _cleared_seat:
 		return
+	if _seat_is_taken(seat):
+		return
 	sit_on(seat)
+
+
+func _seat_is_taken(seat: MeshInstance3D) -> bool:
+	var seat_id := str(seat.get_meta("id", ""))
+	if seat_id.is_empty():
+		return false
+	for other in get_tree().get_nodes_in_group("mb_players"):
+		if other == self or not is_instance_valid(other):
+			continue
+		if other.has_method("get_seat_id") and str(other.get_seat_id()) == seat_id:
+			return true
+	return false
 
 
 # Ищет SeatBlock ПРЯМО ПОД НОГАМИ: центр сиденья по XZ попадает в его

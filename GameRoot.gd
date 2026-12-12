@@ -96,10 +96,13 @@ var net_send_interval := 0.04     # 25 Гц - отправка позиции к
 # Синхронизация движущихся блоков (поезда, платформы, серверные скрипты).
 # Хост сравнивает трансформы с прошлым тиком и рассылает только изменения;
 # гости плавно подтягивают блоки к последней присланной позе.
-const NET_BLOCK_INTERVAL := 0.1
+const NET_BLOCK_INTERVAL := 0.05
 var net_block_timer := 0.0
+const NET_ENTITY_INTERVAL := 0.4
+var _net_entity_timer := 0.0
 var _net_block_cache: Dictionary = {}
 var _net_block_targets: Dictionary = {}
+var _was_network_host := false
 var _net_welcomed := false
 # Ожидание подключения при Join. ENet на недоступный адрес может «молчать»
 # десятки секунд, а игрок всё это время видит пустой мир и думает, что
@@ -269,6 +272,9 @@ func _process(delta):
 		_click_dispatcher.update_hover()
 	if not is_online:
 		return
+	if NetworkManager.is_host and not _was_network_host:
+		_unfreeze_networked_bodies()
+	_was_network_host = NetworkManager.is_host
 	if NetworkManager.is_host:
 		# Хост: агрегируем состояния всех игроков и рассылаем (20 Гц)
 		net_bcast_timer += delta
@@ -289,6 +295,12 @@ func _process(delta):
 			var speed01 := 0.0
 			if player.has_method("get_anim_speed01"):
 				speed01 = float(player.get_anim_speed01())
+			var seat_id := ""
+			var seat_local := Vector3.ZERO
+			if player.has_method("get_seat_id"):
+				seat_id = str(player.get_seat_id())
+			if player.has_method("get_seat_local"):
+				seat_local = player.get_seat_local()
 			NetworkManager.send_to(1, NetProtocol.MSG_PLAYER_STATE, {
 				"x": player.position.x,
 				"y": player.position.y,
@@ -296,11 +308,14 @@ func _process(delta):
 				"rot_y": player.rotation.y,
 				"on_ground": player.is_on_floor(),
 				"sitting": is_sitting,
+				"seat": seat_id,
+				"seat_local": [seat_local.x, seat_local.y, seat_local.z],
 				"look_pitch": pitch,
 				"speed": speed01
 			}, true)
 	if NetworkManager.is_host:
 		_broadcast_block_state(delta)
+		_broadcast_entity_state(delta)
 	else:
 		_apply_block_state(delta)
 
@@ -1340,12 +1355,16 @@ func _on_net_message(sender: int, msg: String, data: Dictionary):
 					# поэтому храним его вместе с позицией.
 					"on_ground": bool(data.get("on_ground", true)),
 					"sitting": bool(data.get("sitting", false)),
+					"seat": str(data.get("seat", "")),
+					"seat_local": data.get("seat_local", [0, 0, 0]),
 					"look_pitch": float(data.get("look_pitch", 0.0)),
 					"speed": float(data.get("speed", -1.0))
 				}
 				# Хост сразу двигает RemotePlayer клиента в реальном времени
 				var host_remote = _get_remote_player(sender)
 				if host_remote:
+					var seat_id := str(data.get("seat", ""))
+					var seat_local := _vec3_from_array(data.get("seat_local", []))
 					host_remote.set_full_state(Vector3(
 						float(data.get("x", 0.0)),
 						float(data.get("y", 0.0)),
@@ -1354,7 +1373,9 @@ func _on_net_message(sender: int, msg: String, data: Dictionary):
 					bool(data.get("on_ground", true)),
 					bool(data.get("sitting", false)),
 					float(data.get("look_pitch", 0.0)),
-					float(data.get("speed", -1.0)))
+					float(data.get("speed", -1.0)),
+					seat_id, seat_local)
+					host_remote.set_seat_node(_world_blocks.get(seat_id, null))
 		NetProtocol.MSG_PLAYER_STATE_BCAST:
 			# Клиент: обновляем цель чужого игрока (интерполяция в RemotePlayer)
 			if not NetworkManager.is_host:
@@ -1363,6 +1384,8 @@ func _on_net_message(sender: int, msg: String, data: Dictionary):
 					return
 				var remote = _get_remote_player(pid)
 				if remote:
+					var seat_id := str(data.get("seat", ""))
+					var seat_local := _vec3_from_array(data.get("seat_local", []))
 					remote.set_full_state(Vector3(
 						float(data.get("x", 0.0)),
 						float(data.get("y", 0.0)),
@@ -1371,10 +1394,15 @@ func _on_net_message(sender: int, msg: String, data: Dictionary):
 					bool(data.get("on_ground", true)),
 					bool(data.get("sitting", false)),
 					float(data.get("look_pitch", 0.0)),
-					float(data.get("speed", -1.0)))
+					float(data.get("speed", -1.0)),
+					seat_id, seat_local)
+					remote.set_seat_node(_world_blocks.get(seat_id, null))
 		NetProtocol.MSG_BLOCK_STATE:
 			if not NetworkManager.is_host:
 				_on_block_state(data)
+		NetProtocol.MSG_ENTITY_STATE:
+			if not NetworkManager.is_host:
+				_apply_entity_state(data)
 		NetProtocol.MSG_SCRIPT_EVENT:
 			if NetworkManager.is_host:
 				var parent_id := str(data.get("parentId", ""))
@@ -1625,6 +1653,12 @@ func _broadcast_player_states():
 		var speed01 := 0.0
 		if player.has_method("get_anim_speed01"):
 			speed01 = float(player.get_anim_speed01())
+		var seat_id := ""
+		var seat_local := Vector3.ZERO
+		if player.has_method("get_seat_id"):
+			seat_id = str(player.get_seat_id())
+		if player.has_method("get_seat_local"):
+			seat_local = player.get_seat_local()
 		NetworkManager.broadcast(NetProtocol.MSG_PLAYER_STATE_BCAST, {
 			"id": NetworkManager.my_id,
 			"x": player.position.x,
@@ -1637,6 +1671,8 @@ func _broadcast_player_states():
 			# прыжка мигала, показывая падение.
 			"on_ground": player.is_on_floor(),
 			"sitting": is_sitting,
+			"seat": seat_id,
+			"seat_local": [seat_local.x, seat_local.y, seat_local.z],
 			"look_pitch": pitch,
 			"speed": speed01
 		}, true)
@@ -1651,6 +1687,8 @@ func _broadcast_player_states():
 			"rot_y": float(s.get("rot_y", 0.0)),
 			"on_ground": bool(s.get("on_ground", true)),
 			"sitting": bool(s.get("sitting", false)),
+			"seat": str(s.get("seat", "")),
+			"seat_local": s.get("seat_local", [0, 0, 0]),
 			"look_pitch": float(s.get("look_pitch", 0.0)),
 			"speed": float(s.get("speed", -1.0))
 		}, true)
@@ -1659,6 +1697,24 @@ func _broadcast_player_states():
 # Серверные скрипты и PhysicsMove двигают блоки только у хоста. Гости получают
 # изменения трансформов и плавно догоняют их; для RigidBody также передаётся
 # скорость, чтобы игрок на сиденье ехал вместе с поездом.
+
+func _unfreeze_networked_bodies() -> void:
+	var seen := {}
+	for raw in _world_blocks.values():
+		if not (raw is Node3D) or not is_instance_valid(raw):
+			continue
+		if not raw.has_meta("physics_body"):
+			continue
+		var body = raw.get_meta("physics_body")
+		if not (body is RigidBody3D) or not is_instance_valid(body):
+			continue
+		var body_id := int((body as Object).get_instance_id())
+		if seen.has(body_id):
+			continue
+		seen[body_id] = true
+		(body as RigidBody3D).freeze = false
+		(body as RigidBody3D).sleeping = false
+
 
 func _transform_to_array(xf: Transform3D) -> Array:
 	var b := xf.basis
@@ -1677,6 +1733,12 @@ func _transform_from_array(values) -> Transform3D:
 		Vector3(float(values[3]), float(values[4]), float(values[5])),
 		Vector3(float(values[6]), float(values[7]), float(values[8])))
 	return Transform3D(b, Vector3(float(values[9]), float(values[10]), float(values[11])))
+
+
+func _vec3_from_array(values) -> Vector3:
+	if not (values is Array) or values.size() < 3:
+		return Vector3.ZERO
+	return Vector3(float(values[0]), float(values[1]), float(values[2]))
 
 func _broadcast_block_state(delta: float) -> void:
 	net_block_timer += delta
@@ -1734,6 +1796,62 @@ func _broadcast_block_state(delta: float) -> void:
 # Сварная сборка (поезд) имеет ОДНО RigidBody3D на много блоков. Шлём позу
 # тела один раз, а не по пакету на каждый блок; гости двигают тело, и все
 # дочерние меши едут вместе с ним.
+func _broadcast_entity_state(delta: float) -> void:
+	_net_entity_timer += delta
+	if _net_entity_timer < NET_ENTITY_INTERVAL:
+		return
+	_net_entity_timer = 0.0
+	var items: Array = []
+	for e in _world_entities:
+		if typeof(e) != TYPE_DICTIONARY:
+			continue
+		var etype := str(e.get("Type", ""))
+		if etype == "Light":
+			items.append({
+				"id": str(e.get("Id", "")),
+				"p": {
+					"LightType": str(e.get("LightType", "Point")),
+					"Color": str(e.get("Color", "#FFFFFF")),
+					"Brightness": float(e.get("Brightness", 1.0)),
+					"Range": float(e.get("Range", 10.0)),
+					"Angle": float(e.get("Angle", 89.0)),
+					"Facing": str(e.get("Facing", "Top")),
+					"RotX": float(e.get("RotX", 0.0)),
+					"RotY": float(e.get("RotY", 0.0)),
+				},
+			})
+		elif etype == "Value":
+			items.append({
+				"id": str(e.get("Id", "")),
+				"p": {"Value": str(e.get("Value", ""))},
+			})
+	if not items.is_empty():
+		NetworkManager.broadcast(NetProtocol.MSG_ENTITY_STATE, {"items": items}, true)
+
+
+func _apply_entity_state(data: Dictionary) -> void:
+	var items = data.get("items", [])
+	if not (items is Array):
+		return
+	for raw in items:
+		if not (raw is Dictionary):
+			continue
+		var item: Dictionary = raw
+		var eid := str(item.get("id", ""))
+		var props = item.get("p", {})
+		if eid.is_empty() or not (props is Dictionary):
+			continue
+		for i in _world_entities.size():
+			var entity = _world_entities[i]
+			if typeof(entity) != TYPE_DICTIONARY or str(entity.get("Id", "")) != eid:
+				continue
+			for key in (props as Dictionary).keys():
+				entity[key] = (props as Dictionary)[key]
+			if str(entity.get("Type", "")) == "Light":
+				_sync_light_node(entity)
+			break
+
+
 func _body_state(block: Node) -> Dictionary:
 	if block.has_meta("physics_body"):
 		var body = block.get_meta("physics_body")
@@ -1777,7 +1895,7 @@ func _on_block_state(data: Dictionary) -> void:
 func _apply_block_state(delta: float) -> void:
 	if _net_block_targets.is_empty():
 		return
-	var weight := clampf(delta * 18.0, 0.2, 1.0)
+	var weight := clampf(delta * 24.0, 0.25, 1.0)
 	var now := Time.get_ticks_msec()
 	var finished: Array = []
 	for key in _net_block_targets.keys():
@@ -1787,12 +1905,28 @@ func _apply_block_state(delta: float) -> void:
 			continue
 		var info: Dictionary = _net_block_targets[key]
 		var target: Transform3D = info.get("t", (block as Node3D).global_transform)
+		var velocity := Vector3.ZERO
+		var vraw = info.get("v", [])
+		if vraw is Array and vraw.size() >= 3:
+			velocity = Vector3(float(vraw[0]), float(vraw[1]), float(vraw[2]))
+		# Extrapolate the last host snapshot a little so a fast train does not
+		# visibly trail one network tick behind.
+		var age := clampf(float(now - int(info.get("at", now))) / 1000.0, 0.0, 0.12)
+		if velocity.length_squared() > 0.0001:
+			target.origin += velocity * age
 		var is_body := bool(info.get("body", false))
 		var body = null
 		if block.has_meta("physics_body"):
 			body = block.get_meta("physics_body")
 			if not (body is RigidBody3D) or not is_instance_valid(body):
 				body = null
+		# Guests never own PhysicsMove or network-driven bodies. Freezing them
+		# kinematically stops local gravity/collisions from fighting the host
+		# snapshots (jerky train, doors that never close, riders drifting back).
+		if body is RigidBody3D and not NetworkManager.is_host:
+			if not (body as RigidBody3D).freeze:
+				(body as RigidBody3D).freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
+				(body as RigidBody3D).freeze = true
 		# Хост перестал присылать обновления (остановился): фиксируем
 		# последнюю позу и гасим скорость, иначе тело уедет по инерции.
 		if now - int(info.get("at", now)) > 700:
