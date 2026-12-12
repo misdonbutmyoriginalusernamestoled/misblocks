@@ -81,10 +81,20 @@ func _ready() -> void:
 	# подпись, поэтому рядом стоит Label, клик по нему тоже переключает.
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 10)
+	row.custom_minimum_size = Vector2(0, 44)
+	row.mouse_filter = Control.MOUSE_FILTER_STOP
+	row.gui_input.connect(func(ev: InputEvent):
+		if ev is InputEventMouseButton and ev.pressed and ev.button_index == MOUSE_BUTTON_LEFT:
+			_check.toggle()
+		elif ev is InputEventScreenTouch and ev.pressed:
+			_check.toggle())
 	col.add_child(row)
 
 	_check = SnapCheckScript.new()
 	_check.set_checked(false)
+	_check.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_check.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_check.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_check.toggled.connect(_on_toggled)
 	row.add_child(_check)
 
@@ -94,10 +104,7 @@ func _ready() -> void:
 	text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	text.add_theme_font_size_override("font_size", 13)
 	text.add_theme_color_override("font_color", StylesheetScript.BUTTON_TEXT)
-	text.mouse_filter = Control.MOUSE_FILTER_STOP
-	text.gui_input.connect(func(ev: InputEvent):
-		if ev is InputEventMouseButton and ev.pressed and ev.button_index == MOUSE_BUTTON_LEFT:
-			_check.toggle())
+	text.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	row.add_child(text)
 
 	var buttons := HBoxContainer.new()

@@ -58,6 +58,11 @@ func _gui_input(event: InputEvent):
 			toggle()
 			# Гасим событие: клик по чекбоксу обработан полностью
 			accept_event()
+	elif event is InputEventScreenTouch:
+		var touch := event as InputEventScreenTouch
+		if touch.pressed:
+			toggle()
+			accept_event()
 
 func _draw():
 	var rect := Rect2(Vector2.ZERO, size)
