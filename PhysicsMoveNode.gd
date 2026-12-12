@@ -373,6 +373,27 @@ func _physics_process(_delta: float) -> void:
 				body3d.angular_velocity = Vector3(
 					0.0, clampf(dyaw * 6.0, -2.5, 2.5), 0.0)
 			_apply_anti_stuck(body3d, use_dir, force, speed, _delta, body_key)
+			# Автоторможение перед стеной: луч на высоте кузова не цепляет
+			# пол/рельсы, но видит препятствие впереди.
+			var wall_ahead := false
+			if keep_upright and speed > 0.5 and use_dir.length_squared() > 0.001:
+				var space := body3d.get_world_3d().direct_space_state
+				if space != null:
+					var from := body3d.global_position + Vector3.UP * 0.7
+					var forward := use_dir.normalized()
+					var look := clampf(speed * 0.9 + 0.8, 1.2, 8.0)
+					var query := PhysicsRayQueryParameters3D.new()
+					query.from = from
+					query.to = from + forward * look
+					query.collision_mask = 1
+					query.exclude = [body3d.get_rid()]
+					var hit := space.intersect_ray(query)
+					if not hit.is_empty():
+						var hit_normal: Vector3 = hit.get("normal", Vector3.UP)
+						var hit_collider = hit.get("collider")
+						var other_mover := hit_collider is Node and (hit_collider as Node).has_meta("physics_move")
+						if hit_normal.y < 0.5 and not other_mover:
+							wall_ahead = true
 			if force != 0.0:
 				body.apply_central_force(use_dir * force)
 			if speed > 0.0:
@@ -393,6 +414,19 @@ func _physics_process(_delta: float) -> void:
 						body.linear_velocity = Vector3(horiz.x, v2.y, horiz.z)
 			# Микровыступ не должен подбрасывать вагон: гасим только
 			# положительную вертикальную скорость, не мешая падению.
+			if keep_upright:
+				var v3: Vector3 = body3d.linear_velocity
+				var along3 := v3.dot(use_dir)
+				if wall_ahead and along3 > 0.0:
+					body3d.linear_velocity = v3 - use_dir * minf(along3, 35.0 * _delta)
+				elif force == 0.0:
+					var damp := exp(-_delta * 1.6)
+					body3d.linear_velocity = Vector3(v3.x * damp, v3.y, v3.z * damp)
+				elif force * along3 < 0.0:
+					# Усиливаем тормозной импульс скрипта: состав встаёт
+					# раньше и не доезжает до стены.
+					var brake := minf(absf(along3), (10.0 + absf(along3) * 2.0) * _delta)
+					body3d.linear_velocity = v3 - use_dir * signf(along3) * brake
 			if keep_upright:
 				var vy: float = body3d.linear_velocity.y
 				if vy > 0.01:

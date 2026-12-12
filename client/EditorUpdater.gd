@@ -19,7 +19,7 @@ const DOWNLOAD_TIMEOUT := 900.0
 
 # Метка сборки редактора. Должна совпадать с EDITOR_VERSION на сайте
 # (/api/editor/version) и обновляться при выпуске.
-const EDITOR_BUILD := "0.3 editor-b168"
+const EDITOR_BUILD := "0.3 editor-b169"
 
 var _session: Node = null
 var _http: HTTPRequest = null
