@@ -29,7 +29,7 @@ func setup(top_height: float) -> void:
 	add_child(background)
 
 	label = Label3D.new()
-	label.font = load("res://fonts/Montserrat-Medium.tres")
+	label.font = load("res://fonts/Montserrat-SemiBold.ttf")
 	label.font_size = 44
 	label.pixel_size = PIXEL_SIZE
 	label.width = 420

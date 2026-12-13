@@ -98,7 +98,7 @@ var net_send_interval := 0.04     # 25 Гц - отправка позиции к
 # Хост сравнивает трансформы с прошлым тиком и рассылает только изменения;
 # гости плавно подтягивают блоки к последней присланной позе.
 const NET_BLOCK_INTERVAL := 0.033
-const BLOCK_INTERP_DELAY_MS := 90
+const BLOCK_INTERP_DELAY_MS := 120
 var net_block_timer := 0.0
 const NET_ENTITY_INTERVAL := 0.4
 var _net_entity_timer := 0.0
@@ -107,6 +107,12 @@ var _net_props_timer := 0.0
 var _net_props_cache: Dictionary = {}
 var _net_block_cache: Dictionary = {}
 var _net_block_targets: Dictionary = {}
+# Host and guest clocks start at different moments. We estimate the offset from
+# the fastest packet (lowest latency) and render the guest a little in the past
+# using host timestamps. This keeps snapshot bursts from changing playback speed.
+var _net_clock_offset := 0.0
+var _net_clock_ready := false
+var _net_block_host_id := 0
 var _was_network_host := false
 var _net_welcomed := false
 # Ожидание подключения при Join. ENet на недоступный адрес может «молчать»
@@ -1836,7 +1842,8 @@ func _broadcast_block_state(delta: float) -> void:
 		if items.size() >= 100:
 			break
 	if not items.is_empty():
-		NetworkManager.broadcast(NetProtocol.MSG_BLOCK_STATE, {"items": items}, true)
+		NetworkManager.broadcast(NetProtocol.MSG_BLOCK_STATE,
+				{"items": items, "ts": now_ms, "h": NetworkManager.my_id}, true)
 
 # Сварная сборка (поезд) имеет ОДНО RigidBody3D на много блоков. Шлём позу
 # тела один раз, а не по пакету на каждый блок; гости двигают тело, и все
@@ -1983,6 +1990,22 @@ func _on_block_state(data: Dictionary) -> void:
 	var items = data.get("items", [])
 	if not (items is Array):
 		return
+	var now := Time.get_ticks_msec()
+	var host_id := int(data.get("h", 0))
+	if host_id > 0 and host_id != _net_block_host_id:
+		# New host (join or migration) means a different process clock.
+		_net_block_host_id = host_id
+		_net_clock_ready = false
+	var host_ts := int(data.get("ts", 0))
+	if host_ts > 0:
+		var sample := float(now - host_ts)
+		if not _net_clock_ready:
+			_net_clock_offset = sample
+			_net_clock_ready = true
+		else:
+			# Fastest observed packet is the best clock estimate; creep upward
+			# slowly so a single lucky packet cannot yank the train forward.
+			_net_clock_offset = minf(sample, _net_clock_offset + 0.05)
 	for raw in items:
 		if not (raw is Dictionary):
 			continue
@@ -1995,19 +2018,19 @@ func _on_block_state(data: Dictionary) -> void:
 		var velocity := Vector3.ZERO
 		if values is Array and values.size() >= 3:
 			velocity = Vector3(float(values[0]), float(values[1]), float(values[2]))
-		var now := Time.get_ticks_msec()
 		var prev = _net_block_targets.get(key, {})
 		var hist: Array = []
 		if prev is Dictionary and prev.get("hist") is Array:
 			hist = (prev.get("hist") as Array).duplicate()
-		hist.append({"t": xf, "at": now})
-		while hist.size() > 5:
+		hist.append({"t": xf, "at": now, "ht": host_ts})
+		while hist.size() > 8:
 			hist.pop_front()
 		_net_block_targets[key] = {
 			"t": xf,
 			"v": velocity,
 			"body": str(item.get("k", "block")) == "body",
 			"at": now,
+			"ht": host_ts,
 			"hist": hist,
 		}
 
@@ -2016,9 +2039,10 @@ func _apply_block_state(delta: float) -> void:
 		return
 	var now := Time.get_ticks_msec()
 	# Render moving objects a little in the past and interpolate through a
-	# short snapshot history. This is a real jitter buffer: packets can arrive
-	# in bursts and the visible train still moves continuously.
-	var render_now := now - BLOCK_INTERP_DELAY_MS
+	# short snapshot history. Host timestamps (not arrival times) drive the
+	# playback, so packets that arrive in bursts do not change the speed.
+	var render_local := float(now - BLOCK_INTERP_DELAY_MS)
+	var render_host := float(now) - _net_clock_offset - float(BLOCK_INTERP_DELAY_MS)
 	var finished: Array = []
 	for key in _net_block_targets.keys():
 		var block = _world_blocks.get(key, null)
@@ -2028,31 +2052,35 @@ func _apply_block_state(delta: float) -> void:
 		var info: Dictionary = _net_block_targets[key]
 		var latest: Transform3D = info.get("t", (block as Node3D).global_transform)
 		var at := int(info.get("at", now))
+		var use_host := _net_clock_ready and int(info.get("ht", 0)) > 0
+		var time_key := "ht" if use_host else "at"
+		var render_time := render_host if use_host else render_local
 		var target := latest
 		var hist = info.get("hist", [])
 		if hist is Array and hist.size() >= 2:
 			var h: Array = hist
 			var first: Dictionary = h[0]
 			var last: Dictionary = h[h.size() - 1]
-			if render_now <= int(first.get("at", 0)):
+			if render_time <= float(first.get(time_key, 0)):
 				target = first.get("t", latest)
 			else:
 				for i in range(1, h.size()):
 					var a: Dictionary = h[i - 1]
 					var b: Dictionary = h[i]
-					var at_a := int(a.get("at", 0))
-					var at_b := int(b.get("at", at_a + 1))
-					if render_now <= at_b:
-						var alpha := clampf(float(render_now - at_a) / float(maxi(1, at_b - at_a)), 0.0, 1.0)
+					var at_a := float(a.get(time_key, 0))
+					var at_b := float(b.get(time_key, at_a + 1.0))
+					if render_time <= at_b:
+						var alpha := clampf((render_time - at_a) / maxf(0.001, at_b - at_a), 0.0, 1.0)
 						target = (a.get("t", latest) as Transform3D).interpolate_with(
 								b.get("t", latest) as Transform3D, alpha)
 						break
-				if render_now > int(last.get("at", 0)):
+				var last_time := float(last.get(time_key, 0))
+				if render_time > last_time:
 					var velocity := Vector3.ZERO
 					var vraw = info.get("v", [])
 					if vraw is Array and vraw.size() >= 3:
 						velocity = Vector3(float(vraw[0]), float(vraw[1]), float(vraw[2]))
-					var late := clampf(float(render_now - int(last.get("at", 0))) / 1000.0, 0.0, 0.1)
+					var late := clampf((render_time - last_time) / 1000.0, 0.0, 0.12)
 					if velocity.length_squared() > 0.0001:
 						target.origin += velocity * late
 		var is_body := bool(info.get("body", false))

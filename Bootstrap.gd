@@ -43,7 +43,7 @@ func _apply_montserrat() -> void:
 	# One font for the whole game and editor. The file is also set in
 	# project.godot, but applying it to the runtime default theme covers
 	# controls created before the project theme is resolved.
-	var font = load("res://fonts/Montserrat-Medium.tres")
+	var font = load("res://fonts/Montserrat-SemiBold.ttf")
 	if font == null:
 		return
 	ThemeDB.fallback_font = font

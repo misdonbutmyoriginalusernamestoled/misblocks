@@ -237,7 +237,7 @@ func _build_font(fam: String, bold: bool) -> void:
 		"arial", "ariel":
 			(base as SystemFont).font_names = PackedStringArray(["Arial", "Helvetica", "Liberation Sans", "sans-serif"])
 		_:
-			var mont := load("res://fonts/Montserrat-Medium.tres")
+			var mont := load("res://fonts/Montserrat-SemiBold.ttf")
 			if mont != null:
 				base = mont
 			else:
